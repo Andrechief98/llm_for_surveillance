@@ -1,952 +1,657 @@
-#!/usr/bin/env python3
+##!/usr/bin/env python3
 
 from flask import Flask, render_template, request, jsonify, session
 from openai import OpenAI
-import actionlib.simple_action_server
-from utilitiesOpenAI import *
 import os
 from werkzeug.utils import secure_filename
 import rospy
-import rosgraph
-from std_msgs.msg import String 
-from std_srvs.srv import Empty 
+import actionlib.simple_action_server
+from utilitiesOpenAI import *
+from std_msgs.msg import String
+from std_srvs.srv import Empty
 from geometry_msgs.msg import PoseStamped
 from llm_interface.srv import triggerGpt, triggerGptResponse, retrieveSystemState
 from llm_interface.msg import goalCheckerLLMAction, goalCheckerLLMResult, goalCheckerLLMFeedback
-from flask_socketio import SocketIO, emit
-import subprocess
-from gazebo_plugins.srv import doorStringCommand, doorStringCommandRequest 
-import re
+from flask_socketio import SocketIO
+import json
 import time
-import actionlib
+import logging
 import yaml
+import subprocess
+import re
+import rosgraph
+import math
+from gazebo_plugins.srv import doorStringCommand, doorStringCommandRequest
+import actionlib
+from collections import deque
+from utilitiesOpenAI import extractFilesFromJson, updateFilesJsonFile
 
+script_dir = os.path.dirname(__file__)
 
+# Log conversation feedback to the terminal
+logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
 
-script_dir = os.path.dirname(__file__) #/home/andrea/ros_packages_aggiuntivi/src/llm_for_surveillance/llm_interface/src
+# In-memory chat history (simple session)
+session = {"messages": []}
 
-session={
-    "messages":[]
-    }
+# Mode-based config
+if rospy.has_param("/markerVisualizationNode/mode"):
+    mode = rospy.get_param("/markerVisualizationNode/mode")
+else:
+    mode = "original"
 
-class ChatNode():
+if mode == "original":
+    file_config = "info.json"
+    file_prompt = "prompts.yaml"
+    file_building_plan = "building_plan.png"
+else:
+    file_config = "info" + mode + ".json"
+    file_prompt = "prompts" + mode + ".yaml"
+    file_building_plan = "building_plan" + mode + ".png"
 
+print(file_config)
+
+# Definition of the chat node
+class ChatNode:
     def __init__(self):
-        rospy.init_node('ChatNode', anonymous=True)
-        self.rosPublisher = rospy.Publisher('assistant_message', String, queue_size=10)
+        rospy.init_node("ChatNode", anonymous=True)
+        self.rosPublisher = rospy.Publisher("assistant_message", String, queue_size=10)
 
-        self.rosServer = rospy.Service('/alert', triggerGpt, self.handleAlert)
-        # self.robotGoalCheckerServer = rospy.Service('/robot_goal_checker', triggerGpt, self.handleRobotGoalChecker)
-        self.robotGoalCheckerServer = actionlib.SimpleActionServer('/robot_goal_checker', goalCheckerLLMAction, self.handleRobotGoalChecker, auto_start = False)
+        self.rosServer = rospy.Service("/alert", triggerGpt, self.handleAlert)
+        self.robotGoalCheckerServer = actionlib.SimpleActionServer(
+            "/robot_goal_checker",
+            goalCheckerLLMAction,
+            self.handleRobotGoalChecker,
+            auto_start=False,
+        )
         self.robotGoalCheckerServer.start()
 
         self.retrieveSystemStateClient = rospy.ServiceProxy("/retrieve_system_state", retrieveSystemState)
         self.resetSensorsActivationClient = rospy.ServiceProxy("/resetSensorActivation", Empty)
 
-        self.client = OpenAI()  
-        required_assistant = "Surveillance guard expert"
-        assistant_instructions = """You are a surveillance guard that must monitor an indoor environment."""
+        self.client = OpenAI()
         self.model_to_use = "gpt-4o"
 
-        assistants_names_list, assistant_ids_list = extractAssistantFromJson(self.client, script_dir)
+        # Load task instructions from yaml
+        with open(f"{script_dir}/../config/{file_prompt}") as f:
+            prompts_dict = yaml.load(f, Loader=yaml.SafeLoader)
+        # Prefer autonomous instructions; fall back to man_in_the_loop if not present
+        prompt_type = "autonomous" if "autonomous" in prompts_dict else "man_in_the_loop"
+        self.task_instructions = prompts_dict[prompt_type]
 
-        self.last_run = None
-
-        file_config = "info.json"
-        file_paths = [f"{script_dir}/../config/{file_config}"]
+        # Ensure the info.json file is available in a vector store for file_search.
+        file_paths = [os.path.join(script_dir, "..", "config", file_config)]
         file_streams = [open(path, "rb") for path in file_paths]
 
-        if required_assistant not in assistants_names_list:
-            # We need to create a new assistant
- 
-            # We update the JSON file 
-            files_name_list, files_id_list, vector_store_id_list = extractFilesFromJson(self.client, script_dir)
-            
-            found = False
-
-            if file_config in files_name_list:
-                # the configuration file is already uploaded. We search for the correct vector_store_id
-
-                for vector_store_id in vector_store_id_list:
-                    for file in self.client.beta.vector_stores.files.list(vector_store_id = vector_store_id):
-                        retrieved_file = self.client.files.retrieve(file_id=file.id)       
-                        if retrieved_file.filename == file_config:
-                            required_vector_store_id =  vector_store_id
-                            found = True
-                            break
-
-                    if found:
-                        break
-                print("already created file info.config considered")
-            else:
-                # Vector store is needed to upload files to the assistant.
-                vector_store = self.client.beta.vector_stores.create(name="Environmental and ROS information for surveillance")
-                required_vector_store_id = vector_store.id
-
-                # We upload the file
-                file_batch = self.client.beta.vector_stores.file_batches.upload_and_poll(
-                    vector_store_id = required_vector_store_id, files=file_streams
-                )
-                # print(file_batch.status)
-                # print(file_batch.file_counts)
-
-                for file in self.client.beta.vector_stores.files.list(vector_store_id = required_vector_store_id):
-                    retrieved_file = self.client.files.retrieve(file_id=file.id)       
+        required_vector_store_id = None
+        files_name_list, files_id_list, vector_store_id_list = extractFilesFromJson(self.client, script_dir)
+        if file_config in files_name_list:
+            for vector_store_id in vector_store_id_list:
+                if not vector_store_id.startswith("vs_"):
+                    continue
+                for file in self.client.vector_stores.files.list(vector_store_id=vector_store_id):
+                    retrieved_file = self.client.files.retrieve(file_id=file.id)
                     if retrieved_file.filename == file_config:
-                        files_name_list.append(file_config)
-                        files_id_list.append(file.id)
-                        vector_store_id_list.append(required_vector_store_id)
-
-
-                updateFilesJsonFile(files_name_list, files_id_list, vector_store_id_list, script_dir)
-                print("New info.config file uploaded")
-
-
-            self.assistant = self.client.beta.assistants.create(
-                model= self.model_to_use,
-                temperature=0.0,
-                name = required_assistant,
-                tools=[
-                        {
-                            "type": "file_search"
-                        },
-                        {
-                            "type": "function", 
-                            "function": {
-                                "name": "retrieve_system_state",
-                                "description": "Use this function to request the current state of the system from the ROS data mediator. It returns information about the positions and orientation of robots and sensors, as well as positions and current states of door actuators . This function should be called before any other function call to ensure awareness of the system’s current condition, or whenever the user asks for the system’s status.",
-                                "parameters": {}
-                                }
-                        },
-                        {
-                            "type": "function", 
-                            "function": {
-                                "name": "reset_sensors_activation",
-                                "description": "Use this function to deactivate all sensors in the environment after the user explicit request.",
-                                "parameters": {}
-                                }
-                        },
-                        {
-                            "type": "function", 
-                            "function": {
-                                "name": "display_cameras",
-                                "description": "It opens a window to visualize each camera. The function must be used every time a camera feed is required or proposed",
-                                "parameters": {
-                                    "type": "object",
-                                    "properties": {
-                                        "cameras_names_list": {
-                                            "type": "array", 
-                                            "description": "List of all the cameras names to considered for visualization.",
-                                            "items" : {
-                                                "type" : "string",
-                                                "description": "Name of a single camera"
-                                            }
-                                            },
-                                        },
-                                    "required": ["cameras_names_list"]
-                                    }
-                                }
-                        },
-                        {
-                            "type": "function",
-                            "function": {
-                                "name": "control_actuator",
-                                "description": "Use this function to control a sequence of door actuators in the environment via ROS service calls defined in the info.json file.",# Each actuator can be opened or closed based on user instructions.",
-                                "parameters": {    
-                                    "type": "object",
-                                    "properties": {
-                                        "actuators_sequence": {
-                                            "type": "array",
-                                            "description": "Ordered list of actuator commands. Each item specifies the ROS service name (from the info.json file) and the desired action ('open' or 'close').",
-                                            "items": {
-                                                "type": "object",
-                                                "properties": {
-                                                    "ros_service_name": {
-                                                        "type": "string",
-                                                        "description": "Name of the ROS service corresponding to a specific door actuator, as defined in the info.json file."
-                                                        },
-                                                    "command": {
-                                                        "type": "string",
-                                                        "enum": ["open", "close"],
-                                                        "description": "Action to perform on the actuator: either 'open' or 'close', based on the user's intent."
-                                                        }
-                                                    },
-                                                "required": ["ros_service_name", "command"]
-                                            }
-                                        }
-                                    },
-                                "required": ["actuators_sequence"]
-                                }
-                            }
-                        },
-                        {
-                            "type": "function", 
-                            "function": {
-                                "name": "send_robots_to_area",
-                                "description": "Use this function to deploy a sequence of robots to corresponding areas. The function will return the success or failure of each robot deployment.",
-                                "parameters": {
-                                    "type": "object",
-                                    "properties": {
-                                        "robots_sequence": {
-                                            "type": "array",
-                                            "description": "Ordered list of robots to deploy. Each item specifies the robot name and the area where the robot must be deployed.",
-                                            "items": {
-                                                "type": "object",
-                                                "properties": {
-                                                    "robot_to_send": {
-                                                        "type": "string",
-                                                        "description": "Name of the considered robot to deploy."
-                                                        },
-                                                    "area_to_reach": {
-                                                        "type": "string",
-                                                        "description": "Name of the area where the corresponding robot must be deploy."
-                                                        }
-                                                    },
-                                                "required": ["robot_to_send", "area_to_reach"]
-                                            }
-                                        },                                    
-                                        },
-                                    "required": ["robots_sequence"]
-                                    }
-                                }
-                        }
-                        # {
-                        #     "type": "function", 
-                        #     "function": {
-                        #         "name": "send_robot_to_area",
-                        #         "description": "Takes the message of the operator and sent the indicated robot to the indicated area. The function will return the success or failure of the execution",
-                        #         "parameters": {
-                        #             "type": "object",
-                        #             "properties": {
-                        #                 "robot_to_send": {
-                        #                     "type": "string", 
-                        #                     "description": "name of the robot to send to a given area, either indicated by the user or indicated in the plan proposed by the LLM module"
-                        #                     },
-                        #                 "area_to_reach": {
-                        #                     "type": "string", 
-                        #                     "description": "A string containing the letter of the area the robot must reach."
-                        #                     }
-                        #                 },
-                        #             "required": ["robot_to_send", "area_to_reach"]
-                        #             }
-                        #         }
-                        # }
-                        # {
-                        #     "type": "function", 
-                        #     "function": {
-                        #         "name": "send_robot_to_area",
-                        #         "description": "Takes the message of the operator and sent the indicated robot to the indicated area. The function will return the success or failure of the execution",
-                        #         "parameters": {
-                        #             "type": "object",
-                        #             "properties": {
-                        #                 "robot_to_send": {
-                        #                     "type": "string", 
-                        #                     "description": "name of the robot to send to a given area, either indicated by the user or indicated in the plan proposed by the LLM module"
-                        #                     },
-                        #                 "area_to_reach": {
-                        #                     "type": "string", 
-                        #                     "description": "A string containing the coordinates (x,y) of the area the robot must reach obtained from info.json file."
-                        #                     },
-                        #                 "ros_topic": {
-                        #                     "type": "string", 
-                        #                     "description": "ros topic that must be consider to control the robot obtained from the info.json file"
-                        #                     },
-                        #                 },
-                        #             "required": ["robot_to_send", "area_to_reach", "ros_topic"]
-                        #             }
-                        #         }
-                        # }
-                    ],
-                tool_resources={"file_search": {"vector_store_ids": [required_vector_store_id]}},
-                instructions= assistant_instructions,
-                response_format={
-                                    "type": "json_schema", 
-                                    "json_schema": {
-                                        "name": "output_schema",
-                                        "schema": {
-                                            "type": "object",
-                                            "properties": {
-                                                "content": {
-                                                    "type": "string",
-                                                    "description": "String containing the actual response of the message."
-                                                    },
-                                            },
-                                            "required": ["content"],
-                                            "additionalProperties": False
-                                            },
-                                        "strict": True
-                                        }
-                                    }
-            )
-            print("New assistant created")
-
-            # Update Assistants json file
-            assistants_names_list.append(self.assistant.name) 
-            assistant_ids_list.append(self.assistant.id)
-            updateAssistantJsonFile(assistants_names_list, assistant_ids_list, script_dir)
-
-        else:
-            # The assistant is already created. We can retrieve it from the JSON file.
-            required_assistant_id = assistant_ids_list[assistants_names_list.index(required_assistant)]
-            self.assistant = self.client.beta.assistants.retrieve(
-                assistant_id = required_assistant_id
-                )
-            print("Already created assistant considered")
-
-
-        # We extract the correct prompt from the yaml file
-        with open(f"{script_dir}/../config/prompts.yaml") as f:
-            prompts_dict = yaml.load(f, Loader=yaml.SafeLoader)
-
-        self.task_instructions = prompts_dict["autonomous"]
-
-        print("Autonomous prompt considered")
-
-
-        # We retrieve the thread
-        required_thread_name = "Surveillance application"
-        threads_name_list, threads_id_list = extractThreadsFromJson(self.client, script_dir)
-
-
-        ######### This section allows to consider the same thread created previously #########
-        # if required_thread_name not in threads_name_list:
-
-        #     self.thread = self.client.beta.threads.create(
-        #         metadata={
-        #             "thread_name":required_thread_name
-        #             },
-        #         messages=[
-        #             {
-        #                 "role": "user",
-        #                 "content": [
-        #                     {
-        #                         "type": "text",
-        #                         "text": self.task_instructions
-        #                     },
-        #                     #   {
-        #                     #     "type": "image_url",      # Immagini prese da internet
-        #                     #     "image_url": {"url": "https://example.com/image.png"} 
-        #                     #   },
-        #                     {
-        #                         "type": "image_file",       # Immagini prese dal computer
-        #                         "image_file": {
-        #                             "file_id": self.img_file.id,
-        #                             "detail":"high" # Può essere "low" e "high" e indica la risoluzione con cui verrà analizzata l'immagine
-        #                             } 
-        #                     },
-        #                 ],
-        #                 "attachments": [
-        #                     { 
-        #                         "file_id": self.info_file.id, 
-        #                         "tools": [
-        #                             {
-        #                                 "type": "file_search"
-        #                                 }
-        #                             ] 
-        #                         }
-        #                 ],
-        #             }
-        #         ]
-        #     )
-        #     print("Created a new thread")
-
-        #     threads_name_list.append(required_thread_name)
-        #     threads_id_list.append(self.thread.id)
-
-        #     updateThreadsJsonFile(threads_name_list,threads_id_list, script_dir)
-
-        # else:
-        #     required_thread_id = threads_id_list[threads_name_list.index(required_thread_name)]
-        #     self.thread = self.client.beta.threads.retrieve(required_thread_id)
-        #     print("Already existing thread considered")
-
-
-
-        ####### To start every time from a complete new conversation, we everytime delete the previous thread (Better for debugging) ######
-
-        if required_thread_name in threads_name_list:
-            required_thread_id = threads_id_list[threads_name_list.index(required_thread_name)]
-            self.thread = self.client.beta.threads.delete(required_thread_id)
-            
-            # UPDATE THREAD JSON FILE
-            # Retrive stored Threads
-            with open(f"{script_dir}/Open AI threads.json", "r") as file:
-                threads_dict = json.load(file)
-
-            # Since we cannot delete all threads together, we create a new list considering only the threads that must remain in the JSON
-            new_threads_list = []
-
-            # Loop on all the threads stored in the json file
-            for thread_dict in threads_dict["threads"]:
-                # If the name of the thread we want to delete is found, we pass to the next iteration. We don't add the thread in the list
-                if required_thread_name == thread_dict["thread_name"]:
-                    continue
-                # If the name of the thread we want to delete is not equal to the current thread of the loop, we can add it to the final list of thread to store in the JSON
-                else:
-                    new_threads_list.append(thread_dict)
-            
-            # We update the list of threads of the JSON by saving the list created by the loop
-            threads_dict["threads"] = new_threads_list
-
-            # We overwrite the JSON
-            with open(f"{script_dir}/Open AI threads.json", "w") as file:
-                json.dump(threads_dict, file, indent=2)
-
-            print("Existing thread deleted")
-
-            # Since we changed the JSON, we update our lists of threads names and corresponding threads IDs to obtain an ordered list
-            threads_name_list, threads_id_list = extractThreadsFromJson(self.client, script_dir)
-  
-
-        if self.model_to_use == "gpt-4o":
-            # it can process both files and images
-
-            # If we want to upload images in the thread we can create images in case of new one or retrieve already created images:
-            required_files_names_list = ["building_plan.png"]
-            files_name_list, files_id_list, vector_store_id_list = extractFilesFromJson(self.client, script_dir)
-            print(files_name_list)
-            
-            for required_file_name in required_files_names_list:
-                if required_file_name in files_name_list:
-                    # If the image is already created, we retrieve the image
-                    required_file_id = files_id_list[files_name_list.index(required_file_name)]
-                    self.img_file = self.client.files.retrieve(required_file_id)
-                    print("Already created file considered")
-                else:
-                    # Otherwise, we create the image and we update the JSON file
-                    self.img_file = self.client.files.create(
-                            file=open(f"{script_dir}/static/uploads/{required_file_name}", "rb"),
-                            purpose="vision"
-                        )
-                    required_file_id = self.img_file.id
-
-                    files_name_list.append(required_file_name)
-                    files_id_list.append(required_file_id)
-                    vector_store_id_list.append("/")
-
-                    updateFilesJsonFile(files_name_list, files_id_list, vector_store_id_list, script_dir)
-                    print("Files uploaded")
-                    
-
-            
-            self.thread = self.client.beta.threads.create(
-                    metadata={
-                        "thread_name":required_thread_name
-                        },
-                    messages=[
-                        {
-                            "role": "user",
-                            "content": [
-                                {
-                                    "type": "text",
-                                    "text": self.task_instructions
-                                },
-                                {
-                                    "type": "image_file",       
-                                    "image_file": {
-                                        "file_id": self.img_file.id,
-                                        "detail":"high" # Image resolution: "low" or "high"
-                                        } 
-                                },
-                            ],
-                            # "attachments": [
-                            #     { 
-                            #         "file_id": self.info_file.id, 
-                            #         "tools": [
-                            #             {
-                            #                 "type": "file_search"
-                            #                 }
-                            #             ] 
-                            #         }
-                            # ],
-                        }
-                    ]
-                )
-        elif self.model_to_use == "o3-mini":
-            # It cannot process images
-            self.thread = self.client.beta.threads.create(
-                    metadata={
-                        "thread_name":required_thread_name
-                        },
-                    messages=[
-                        {
-                            "role": "user",
-                            "content": [
-                                {
-                                    "type": "text",
-                                    "text": self.task_instructions
-                                },
-                            ],
-                            # "attachments": [
-                            #     { 
-                            #         "file_id": self.info_file.id, 
-                            #         "tools": [
-                            #             {
-                            #                 "type": "file_search"
-                            #                 }
-                            #             ] 
-                            #         }
-                            # ],
-                        }
-                    ]
-                )
-
-        
-        print("New thread created")
-
-        threads_name_list.append(required_thread_name)
-        threads_id_list.append(self.thread.id)
-
-        updateThreadsJsonFile(threads_name_list,threads_id_list, script_dir)
-
-    
-    def handleRobotGoalChecker(self,goal):
-        if goal:
-            
-            feedback = goalCheckerLLMFeedback()
-            result = goalCheckerLLMResult()
-
-            # Inserimento del messaggio ricevuto nella cronologia della chat come se provenisse dall’operatore (OpenAI non prevede messaggi associati a figure diverse da operatore o assistant)
-            session["messages"].append({"role": "user", "content": f"{goal.message_for_LLM}"})
-
-            while True:
-                feedback.status_LLM = "Sending robot goal report to LLM..."
-                self.robotGoalCheckerServer.publish_feedback(feedback)
-
-                if self.last_run == None or self.last_run.status == 'completed':
-
-                    # Registrazione del messaggio nel thread della conversazione
-                    self.client.beta.threads.messages.create(
-                        thread_id=self.thread.id,
-                        role="user",
-                        content=goal.message_for_LLM
-                    )
-
-                    # run per ottenere la risposta dell’LLM
-                    self.last_run = self.client.beta.threads.runs.create_and_poll(
-                        thread_id=self.thread.id,
-                        assistant_id=self.assistant.id,
-                        model=self.model_to_use,
-                    )
-                    
-                    if self.last_run.status == 'completed':
-                        messages = self.client.beta.threads.messages.list(
-                            thread_id=self.thread.id
-                        )
-
-                        message_dictionary = json.loads(messages.data[0].content[0].text.value)
-                        assistant_reply = message_dictionary["content"]
-                        print(assistant_reply)
-                        
-                        # Aggiorna la cronologia della chat con la risposta dell’LLM
-                        session["messages"].append({"role": "assistant", "content": assistant_reply})
-                        
-                        socketio.emit('new_message', {"role": "assistant", "content": assistant_reply})
-
-                        result.success = f"Message from robot correctly processed by the LLM"
-                    
-
-                    else:
-                        print("Error in the response generation:", self.last_run.status)
-                        result.success = f"Message from robot NOT processed by the LLM"
-                    
-                    #rospy.loginfo(result.success)
-                    self.robotGoalCheckerServer.set_succeeded(result)
-                    return 
-                else:
-                    continue
-        else:
-            result.success = f"No message received from robot"
-            rospy.loginfo(result.success)
-            self.robotGoalCheckerServer.set_succeeded(result)
-
-            return 
-
-    
-    
-    def handleAlert(self,req):
-    ## gestire l'esecuzione della run dove si aggiunge all contesto dell'LLM il messaggio ricevuto e si esegue la funzione per l'ottenimento delle strategie
-
-        if req:
-            # Estrai e decodifica il messaggio ricevuto via ros service
-            request_info = json.loads(req.alert_info)
-            
-            # Eliminiamo "robot_list_name", "sensors_list_names", "current_orientation" di ogni robot e di ogni sensore
-            
-            with open(f"{script_dir}/../config/info.json", "r") as f:
-                info = json.load(f)
-    
-            areas_dict = info["areas"]
-        
-            
-            del request_info["robots_list_names"]
-            del request_info["sensors_list_names"]
-            del request_info["actuators_list_names"]
-
-            robots_name = request_info["robots"].keys()
-
-            for robot_name in robots_name:
-                
-                x, y, z = request_info["robots"][robot_name]["current_position"]
-    
-                for area_name, area_info in areas_dict.items():
-                    x_range = area_info["coordinate_ranges"]["x"]
-                    y_range = area_info["coordinate_ranges"]["y"]
-
-                    if x_range["min"] <= x <= x_range["max"] and y_range["min"] <= y <= y_range["max"]:
-                        request_info["robots"][robot_name]["current_area"] = area_name
+                        required_vector_store_id = vector_store_id
                         break
+                if required_vector_store_id:
+                    break
 
-                del request_info["robots"][robot_name]["current_orientation"]
-            
-            del request_info["sensors"]
-
-
-            doors_name = request_info["actuators"].keys()
-
-            for door_name in doors_name:
-                del request_info["actuators"][door_name]["position"]
-            
-            #print(request_info)
-            self.alert_info = request_info
-            
-
-            # Inserimento del messaggio ricevuto nella cronologia della chat come se provenisse dall’operatore (OpenAI non prevede messaggi associati a figure diverse da operatore o assistant)
-            session["messages"].append({"role": "user", "content": f"{json.dumps(self.alert_info)}"})
-            
-            # Stampa l'allert nella chat da parte dell'USER:
-            active_sensors = self.alert_info["activated_sensors"]
-            socketio.emit('new_message', {"role": "data_mediator", "content": f"ALERT: \n Activated sensors: {active_sensors}"})
-
-            # Registrazione del messaggio nel thread della conversazione
-            self.client.beta.threads.messages.create(
-                thread_id=self.thread.id,
-                role="user",
-                content=json.dumps(self.alert_info)
+        if required_vector_store_id is None:
+            vector_store = self.client.vector_stores.create(
+                name="Environmental and ROS information for surveillance"
             )
-            
-            start_response_time = time.time()
-
-            # run per ottenere la risposta dell’LLM
-            self.last_run = self.client.beta.threads.runs.create_and_poll(
-                thread_id=self.thread.id,
-                assistant_id=self.assistant.id,
-                model=self.model_to_use,
+            required_vector_store_id = vector_store.id
+            self.client.vector_stores.file_batches.upload_and_poll(
+                vector_store_id=required_vector_store_id, files=file_streams
             )
-            
-            if self.last_run == None or self.last_run.status == 'completed':
-                end_response_time = time.time()
-                inference_plan_time = end_response_time - start_response_time
-                print(f"Inference plan time: {inference_plan_time}")
+            for file in self.client.vector_stores.files.list(vector_store_id=required_vector_store_id):
+                retrieved_file = self.client.files.retrieve(file_id=file.id)
+                if retrieved_file.filename == file_config and file_config not in files_name_list:
+                    files_name_list.append(file_config)
+                    files_id_list.append(file.id)
+                    vector_store_id_list.append(required_vector_store_id)
+            updateFilesJsonFile(files_name_list, files_id_list, vector_store_id_list, script_dir)
 
-                messages = self.client.beta.threads.messages.list(
-                    thread_id=self.thread.id
-                )
-                # 
-                message_dictionary = json.loads(messages.data[0].content[0].text.value)
-                assistant_reply = message_dictionary["content"]
-                
-                # Aggiorna la cronologia della chat con la risposta dell’LLM
-                session["messages"].append({"role": "assistant", "content": assistant_reply})
-                socketio.emit('new_message', {"role": "assistant", "content": assistant_reply})
+        # Always close streams
+        for fs in file_streams:
+            try:
+                fs.close()
+            except Exception:
+                pass
 
+        if required_vector_store_id is None:
+            raise RuntimeError("Unable to determine required_vector_store_id for file_search tool")
 
-                # To allow to obtain the plan and then perform the actions, we send an automatic message to the LLM after the plan proposal:
-                self.client.beta.threads.messages.create(
-                    thread_id=self.thread.id,
-                    role="user",
-                    content="Execute the proposed plan"
-                )
-                
-                start_response_time = time.time()
+        # Define tools for Responses API
+        self.tools = [
+            {
+                "type": "file_search",
+                "vector_store_ids": [required_vector_store_id],
+            },
+            {
+                "type": "function",
+                "name": "retrieve_system_state",
+                "description": "Request the current system state from the ROS data mediator.",
+                "parameters": {},
+            },
+            {
+                "type": "function",
+                "name": "reset_sensors_activation",
+                "description": "Deactivate all sensors in the environment.",
+                "parameters": {},
+            },
+            {
+                "type": "function",
+                "name": "display_cameras",
+                "description": "Open a window to visualize each camera.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "cameras_names_list": {
+                            "type": "array",
+                            "description": "List of camera names.",
+                            "items": {"type": "string"},
+                        }
+                    },
+                    "required": ["cameras_names_list"],
+                },
+            },
+            {
+                "type": "function",
+                "name": "control_actuator",
+                "description": f"Use this function to control a sequence of door actuators in the environment via ROS service calls defined in the {file_config} file.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "actuators_sequence": {
+                            "type": "array",
+                            "description": f"Ordered list of actuator commands. Each item specifies the ROS service name (from the {file_config} file) and the desired action ('open' or 'close').",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "ros_service_name": {"type": "string"},
+                                    "command": {"type": "string", "enum": ["open", "close"]},
+                                },
+                                "required": ["ros_service_name", "command"],
+                            },
+                        }
+                    },
+                    "required": ["actuators_sequence"],
+                },
+            },
+            {
+                "type": "function",
+                "name": "send_robots_to_area",
+                "description": "Deploy a sequence of robots to specified areas. Before moving each robot, all doors along the shortest path from the robot's current area to the target area will be automatically opened.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "robots_sequence": {
+                            "type": "array",
+                            "description": "Ordered list of robots and target areas.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "robot_to_send": {"type": "string"},
+                                    "area_to_reach": {"type": "string"},
+                                },
+                                "required": ["robot_to_send", "area_to_reach"],
+                            },
+                        }
+                    },
+                    "required": ["robots_sequence"],
+                },
+            },
+        ]
 
-                # run per far eseguire le actions all’LLM
-                self.last_run = self.client.beta.threads.runs.create_and_poll(
-                    thread_id=self.thread.id,
-                    assistant_id=self.assistant.id,
-                    model=self.model_to_use,
-                )
-                
-                if self.last_run.status == 'completed':
-                    return
-                
-                elif self.last_run.status == "requires_action":
-                    end_response_time = time.time()
-                    inference_action_time = end_response_time - start_response_time
-                    print(f"Inference action time: {inference_action_time}")
+        # Initialize conversation memory
+        # Start with a system-style instruction so the model understands its role.
+        session["messages"] = [
+            {"role": "system", "content": self.task_instructions}
+        ]
 
-                    while self.last_run.status == 'requires_action':
-                        # print("List of all function calls:")
-                        # print(self.last_run.required_action.submit_tool_outputs.tool_calls)
+        # Enforce autonomous behavior: do not ask the operator for confirmation.
+        # The LLM must call tools and execute required actions directly.
+        session["messages"].append({
+            "role": "system",
+            "content": (
+                "AUTONOMOUS_MODE: You must act without asking an operator for approval. "
+                "If actions are required, call the appropriate tool (e.g. control_actuator, "
+                "send_robots_to_area, retrieve_system_state). After executing tools, return a "
+                "brief JSON summary of executed actions and outcomes. Do not prompt for human confirmation."
+            )
+        })
 
-                        tool_outputs = []
-
-                        # Loop through each tool required by a single action step (no information are returned to the LLM before finishing this sequence of actions)
-                        for tool in self.last_run.required_action.submit_tool_outputs.tool_calls:
-                            print("Considered function:")
-                            print(f"\t{tool.function.name}")
-                            print("Function arguments:")
-                            print(f"\t{tool.function.arguments}\n")
-
-                            # Extraction of the function arguments:
-                            args = json.loads(tool.function.arguments)
-                            
-
-                            # if tool.function.name == "send_robot_to_area":
-                                
-                            #     # Function execution
-                            #     # result = self.send_robot_to_area(args["robot_to_send"], args["area_to_reach"], args["ros_topic"])
-                            #     result = self.send_robot_to_area(args["robot_to_send"], args["area_to_reach"])
-
-                            #     # Serve per dire all'LLM che la funzione è stata eseguita
-                            #     tool_outputs.append({
-                            #     "tool_call_id": tool.id,
-                            #     "output": result
-                            #     })
-                            
-                            if tool.function.name == "send_robots_to_area":
-
-                                # Function execution
-                                # result = self.send_robot_to_area(args["robot_to_send"], args["area_to_reach"], args["ros_topic"])
-                                result = self.send_robots_to_area(args["robots_sequence"])
-
-                                # Serve per dire all'LLM che la funzione è stata eseguita
-                                tool_outputs.append({
-                                "tool_call_id": tool.id,
-                                "output": result
-                                })
-                            
-                            elif tool.function.name == "display_cameras":
-
-                                # Function execution
-                                result = self.display_cameras(args["cameras_names_list"])
-
-                                # Serve per dire all'LLM che la funzione è stata eseguita
-                                tool_outputs.append({
-                                "tool_call_id": tool.id,
-                                "output": result
-                                })
-                            
-                            elif tool.function.name == "reset_sensors_activation":
-
-                                # Function execution
-                                result = self.reset_sensors_activation()
-
-                                # Serve per dire all'LLM che la funzione è stata eseguita
-                                tool_outputs.append({
-                                "tool_call_id": tool.id,
-                                "output": result
-                                })
-
-                            elif tool.function.name == "control_actuator":
-
-                                # Function execution
-                                result = self.control_actuator(args["actuators_sequence"])
-
-                                # Serve per dire all'LLM che la funzione è stata eseguita
-                                tool_outputs.append({
-                                "tool_call_id": tool.id,
-                                "output": result
-                                })
-                            
-                            elif tool.function.name == "retrieve_system_state":
-
-                                # Function execution
-                                result = self.retrieve_system_state()
-
-                                # Serve per dire all'LLM che la funzione è stata eseguita
-                                tool_outputs.append({
-                                "tool_call_id": tool.id,
-                                "output": result
-                                })
-                            
-                            elif tool is None:
-                                continue
-
-                            else:
-                                print("No valid function call")
-                            
-
-                        if tool_outputs:
-                            try:
-                                self.last_run = self.client.beta.threads.runs.submit_tool_outputs_and_poll(
-                                    thread_id=self.thread.id,
-                                    run_id=self.last_run.id,
-                                    tool_outputs=tool_outputs
-                                )
-                            except Exception as e:
-                                print("Failed to submit tool outputs:", e)
-                        else:
-                            print("No tool outputs to submit.")
-                        
-
-                        
-
-                    if self.last_run.status == 'completed':
-                        messages = self.client.beta.threads.messages.list(
-                            thread_id=self.thread.id
-                        )
-                    
-                        message_dictionary = json.loads(messages.data[0].content[0].text.value)
-                        print(message_dictionary)
-
-                        assistant_reply = message_dictionary["content"]
-                        
-                        if isinstance(assistant_reply,dict):
-                            assistant_reply = assistant_reply["content"]
-
-                        print(assistant_reply)
-                        session["messages"].append({"role": "assistant", "content": assistant_reply})                        
-                        socketio.emit('new_message', {"role": "assistant", "content": assistant_reply})
-
-                        return triggerGptResponse("Success")
-
-
-                    else:
-                        print("Run not completed. Current status:")
-                        print(self.last_run.status)
-
-                        return triggerGptResponse("Failed")
-
-                else:
-                    print("Error in the response generation. Current status:")
-                    print(self.last_run.status)
-                    return triggerGptResponse("Failed")
-                
-                
+        # Ensure the building plan image is accessible
+        required_files_names_list = [file_building_plan]
+        files_name_list, files_id_list, vector_store_id_list = extractFilesFromJson(self.client, script_dir)
+        for required_file_name in required_files_names_list:
+            if required_file_name in files_name_list:
+                required_file_id = files_id_list[files_name_list.index(required_file_name)]
+                try:
+                    self.img_file = self.client.files.retrieve(required_file_id)
+                except Exception as e:
+                    # File not found, remove from list and upload anew
+                    idx = files_name_list.index(required_file_name)
+                    files_name_list.pop(idx)
+                    files_id_list.pop(idx)
+                    vector_store_id_list.pop(idx)
+                    self.img_file = self.client.files.create(
+                        file=open(f"{script_dir}/static/uploads/{required_file_name}", "rb"),
+                        purpose="vision",
+                    )
+                    files_name_list.append(required_file_name)
+                    files_id_list.append(self.img_file.id)
+                    vector_store_id_list.append("/")
+                    updateFilesJsonFile(files_name_list, files_id_list, vector_store_id_list, script_dir)
             else:
-                print("Error in the response generation:", self.last_run.status)
+                self.img_file = self.client.files.create(
+                    file=open(f"{script_dir}/static/uploads/{required_file_name}", "rb"),
+                    purpose="vision",
+                )
+                required_file_id = self.img_file.id
+                files_name_list.append(required_file_name)
+                files_id_list.append(required_file_id)
+                vector_store_id_list.append("/")
+                updateFilesJsonFile(files_name_list, files_id_list, vector_store_id_list, script_dir)
 
-            return triggerGptResponse("Success")
+        print("ChatNode initialized")
+
+    def _build_response_input(self) -> list:
+        """Builds the input conversation state for the Responses API from current session."""
+        input_messages = []
+        for msg in session["messages"]:
+            role = msg.get("role", "user")
+            content_type = "input_text"
+            if role == "assistant":
+                content_type = "output_text"
+            input_messages.append(
+                {
+                    "type": "message",
+                    "role": role,
+                    "content": [{"type": content_type, "text": msg.get("content", "")}],
+                }
+            )
+        return input_messages
+
+    def _extract_assistant_response(self, response):
+        if hasattr(response, "output_text") and response.output_text:
+            return response.output_text
+        if hasattr(response, "output") and response.output:
+            for item in response.output:
+                if getattr(item, "type", None) == "message":
+                    content_list = getattr(item, "content", [])
+                    for c in content_list:
+                        if getattr(c, "type", None) == "output_text":
+                            return getattr(c, "text", "")
+        return ""
+
+    def _extract_tool_calls(self, response):
+        """Return list of tool call dicts from a Responses API response."""
+        tool_calls = []
+        if not hasattr(response, "output") or not response.output:
+            return tool_calls
+
+        for item in response.output:
+            if getattr(item, "type", None) == "function_call":
+                tool_calls.append({
+                    "name": getattr(item, "name", None),
+                    "arguments": getattr(item, "arguments", None),
+                    "call_id": getattr(item, "call_id", None),
+                })
+        return tool_calls
+
+    def _execute_tool_call(self, call):
+        """Execute a local tool implementation and append its result to history."""
+        name = call.get("name")
+        arguments = call.get("arguments")
+        logging.info(f"[Tool] Calling: {name} with args: {arguments}")
+        tool_fn = getattr(self, name, None)
+        if tool_fn is None:
+            output = f"Tool '{name}' not implemented."
         else:
+            try:
+                args = {}
+                if arguments:
+                    args = json.loads(arguments)
+                result = tool_fn(**args) if isinstance(args, dict) else tool_fn(args)
+                output = json.dumps(result) if not isinstance(result, str) else result
+            except Exception as e:
+                output = f"Tool '{name}' execution error: {e}"
+
+        logging.info(f"[Tool] {name} output: {output}")
+
+        # Add tool output back into the session so subsequent responses can use it
+        session["messages"].append({
+            "role": "system",
+            "content": f"Tool {name} output: {output}",
+        })
+        return output
+
+    def _llm_respond(self, role: str, message: str) -> str:
+        """Core loop: append a message with given role, then loop for tool calls and final response."""
+        session["messages"].append({"role": role, "content": message})
+        logging.info(f"[Chat] {role}: {message[:200]}...")
+
+        for _ in range(3):
+            response = self.client.responses.create(
+                model=self.model_to_use,
+                input=self._build_response_input(),
+                instructions=self.task_instructions,
+                tools=self.tools,
+                tool_choice="auto",
+            )
+
+            tool_calls = self._extract_tool_calls(response)
+            if tool_calls:
+                for call in tool_calls:
+                    self._execute_tool_call(call)
+                continue
+
+            assistant_reply = self._extract_assistant_response(response)
+            if assistant_reply:
+                session["messages"].append({"role": "assistant", "content": assistant_reply})
+                logging.info(f"[Chat] Assistant: {assistant_reply}")
+                return assistant_reply
+
+        logging.warning("[Chat] No assistant response received after tool calls")
+        return ""
+
+    def chat(self, user_message: str) -> str:
+        """Handle a human user message (role='user')."""
+        return self._llm_respond("user", user_message)
+
+    def _system_chat(self, system_message: str) -> str:
+        """Handle a system-triggered message (role='system'), not a human user."""
+        return self._llm_respond("system", system_message)
+
+    def handleRobotGoalChecker(self, goal):
+        result = goalCheckerLLMResult()
+        if not goal or not getattr(goal, "message_for_LLM", None):
+            result.success = "Function handleRobotGoalChecker: No message received from robot"
+            self.robotGoalCheckerServer.set_succeeded(result)
+            return
+
+        # Robot-triggered message — use system role, not user
+        assistant_reply = self._system_chat(goal.message_for_LLM)
+        socketio.emit("new_message", {"role": "assistant", "content": assistant_reply})
+
+        result.success = "Message from robot correctly processed by the LLM"
+        self.robotGoalCheckerServer.set_succeeded(result)
+
+    def handleAlert(self, req):
+        if not req or not getattr(req, "alert_info", None):
             return triggerGptResponse("Failed")
+
+        try:
+            request_info = json.loads(req.alert_info)
+        except Exception:
+            return triggerGptResponse("Failed")
+
+        with open(f"{script_dir}/../config/{file_config}", "r") as f:
+            info = json.load(f)
+
+        areas_dict = info.get("areas", {})
+        request_info.pop("robots_list_names", None)
+        request_info.pop("sensors_list_names", None)
+        request_info.pop("actuators_list_names", None)
+
+        # Include area definitions and connections from the config so the LLM
+        # can reason about positions and paths without relying on file_search.
+        request_info["area_definitions"] = areas_dict
+        request_info["area_connections"] = info.get("areas_connections", [])
+
+        # Calculate distances between robots and areas
+        distance_analysis = {}
+        robots_positions = {}
         
+        for robot_name, robot_info in request_info.get("robots", {}).items():
+            x, y, _ = robot_info.get("current_position", (0, 0, 0))
+            robots_positions[robot_name] = (x, y)
+            distance_analysis[robot_name] = {}
+            
+            # Find current area and calculate distances to other areas
+            current_area = None
+            for area_name, area_info in areas_dict.items():
+                x_range = area_info["coordinate_ranges"]["x"]
+                y_range = area_info["coordinate_ranges"]["y"]
+                if x_range["min"] <= x <= x_range["max"] and y_range["min"] <= y <= y_range["max"]:
+                    request_info["robots"][robot_name]["current_area"] = area_name
+                    current_area = area_name
+                    break
+            
+            # Calculate distance to area centers
+            for area_name, area_info in areas_dict.items():
+                area_x = area_info["coordinates"]["x"]
+                area_y = area_info["coordinates"]["y"]
+                dist = math.sqrt((x - area_x) ** 2 + (y - area_y) ** 2)
+                distance_analysis[robot_name][area_name] = round(dist, 2)
+            
+            request_info["robots"][robot_name].pop("current_orientation", None)
+
+        # Calculate robot-to-robot distances
+        robot_pairs_distances = {}
+        robot_names_list = list(robots_positions.keys())
+        for i, robot1 in enumerate(robot_names_list):
+            for robot2 in robot_names_list[i+1:]:
+                x1, y1 = robots_positions[robot1]
+                x2, y2 = robots_positions[robot2]
+                dist = math.sqrt((x1 - x2) ** 2 + (y1 - y2) ** 2)
+                robot_pairs_distances[f"{robot1}_to_{robot2}"] = round(dist, 2)
+
+        # Add distance analysis to request
+        request_info["distance_analysis"] = {
+            "robot_to_areas": distance_analysis,
+            "robot_to_robot": robot_pairs_distances
+        }
+
+        # Keep sensor positions so the LLM can reason about their locations
+        # Only remove orientation data which is not needed for decision-making
+        for sensor_info in request_info.get("sensors", {}).values():
+            sensor_info.pop("orientation", None)
+        for door_info in request_info.get("actuators", {}).values():
+            # Keep position so the LLM knows where doors are located
+            door_info.pop("state", None)
+
+        # Log distance information
+        logging.info(f"Distance Analysis: Robot-to-Areas: {distance_analysis}")
+        logging.info(f"Robot-to-Robot Distances: {robot_pairs_distances}")
+
+        # Automatically dispatch the nearest robot to the area(s) of activated sensors.
+        try:
+            activated_sensors = request_info.get("activated_sensors", [])
+            affected_areas = set()
+            for area_name, area_info in areas_dict.items():
+                sensors = area_info.get("sensors", [])
+                for s in activated_sensors:
+                    # Regular sensor match (Lidar/Camera)
+                    if s in sensors:
+                        affected_areas.add(area_name)
+                    # If a robot detected the actor, map the robot to its area using its position
+                    elif isinstance(s, str) and s.startswith("turtlebot") and s in request_info.get("robots", {}):
+                        robot_pos = request_info["robots"].get(s, {}).get("current_position", None)
+                        if robot_pos:
+                            x_r, y_r, _ = robot_pos
+                            x_range = area_info["coordinate_ranges"]["x"]
+                            y_range = area_info["coordinate_ranges"]["y"]
+                            if x_range["min"] <= x_r <= x_range["max"] and y_range["min"] <= y_r <= y_range["max"]:
+                                affected_areas.add(area_name)
+
+            robots_sequence = []
+            for area in affected_areas:
+                # Find nearest robot to this area using the precomputed distance_analysis
+                nearest_robot = None
+                nearest_dist = float("inf")
+                for robot_name, areas_map in distance_analysis.items():
+                    dist = areas_map.get(area, None)
+                    if dist is None:
+                        continue
+                    if dist < nearest_dist:
+                        nearest_dist = dist
+                        nearest_robot = robot_name
+
+                if nearest_robot:
+                    robots_sequence.append({"robot_to_send": nearest_robot, "area_to_reach": area})
+
+            if robots_sequence:
+                try:
+                    dispatch_result = self.send_robots_to_area(robots_sequence)
+                    logging.info(f"Dispatch result for alert: {dispatch_result}")
+                    # Inform UI about automatic dispatch
+                    try:
+                        socketio.emit("new_message", {"role": "system", "content": f"Automatic dispatch: {dispatch_result}"})
+                    except Exception:
+                        pass
+                except Exception as e:
+                    logging.warning(f"Failed to dispatch robots automatically: {e}")
+        except Exception as e:
+            logging.warning(f"Error while attempting automatic robot dispatch: {e}")
+
+        # Alert-triggered message — use system role, not user (the alert came from the system, not a human)
+        assistant_reply = self._system_chat(json.dumps(request_info))
+        socketio.emit("new_message", {"role": "assistant", "content": assistant_reply})
+        return triggerGptResponse("Success")
 
     def reset_sensors_activation(self):
-        response = self.resetSensorsActivationClient()
-        return f"All sensors deactivated"
+        self.resetSensorsActivationClient()
+        return "All sensors deactivated"
 
-    # Funzione che fa ricavare sia robot name, che area coordinates che topic names all'LLM (poco robusta agli errori)
-    # def send_robot_to_area(self, robot, area, topic):
+    def retrieve_system_state(self):
+        response = self.retrieveSystemStateClient()
+        system_state = json.loads(response.system_state)
+        with open(f"{script_dir}/../config/{file_config}", "r") as f:
+            info = json.load(f)
+        areas_dict = info.get("areas", {})
 
-    #     topics_info_list = rospy.get_published_topics()
-    #     topics_names_list = [topic_info[0] for topic_info in topics_info_list]
+        system_state.pop("robots_list_names", None)
+        system_state.pop("sensors_list_names", None)
+        system_state.pop("actuators_list_names", None)
 
-    #     if topic in topics_names_list and "goal" in topic:
+        # Include area definitions and connections from the config so the LLM
+        # can reason about positions and paths without relying on file_search.
+        system_state["area_definitions"] = areas_dict
+        system_state["area_connections"] = info.get("areas_connections", [])
 
-    #         # area = area.strip("()")
-    #         # area = tuple(map(float, area.split(',')))
-    #         # print(area)  # Output: (1.5, 4.5)
-    #         # area_x, area_y = tuple(area)
+        for robot_name, robot_data in system_state.get("robots", {}).items():
+            x, y, z = robot_data.get("current_position", (0, 0, 0))
+            for area_name, area_info in areas_dict.items():
+                x_range = area_info["coordinate_ranges"]["x"]
+                y_range = area_info["coordinate_ranges"]["y"]
+                if x_range["min"] <= x <= x_range["max"] and y_range["min"] <= y <= y_range["max"]:
+                    system_state["robots"][robot_name]["current_area"] = area_name
+                    break
+            system_state["robots"][robot_name].pop("current_orientation", None)
 
-    #         numbers = re.findall(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", area)
+        # Keep sensor positions so the LLM can reason about their locations
+        for sensor_info in system_state.get("sensors", {}).values():
+            sensor_info.pop("orientation", None)
+        for door_name, door_info in system_state.get("actuators", {}).items():
+            # Keep position so the LLM knows where doors are located
+            door_info.pop("state", None)
 
-    #         # Converti in float e crea la tupla
-    #         area_x, area_y = tuple(map(float, numbers))
+        return json.dumps(system_state)
 
+    def _find_path_and_open_doors(self, robot_current_area, target_area):
+        """
+        BFS-based pathfinding using areas_connections from the config.
+        Opens all doors along the shortest path from robot_current_area to target_area.
+        Returns a string summary of opened doors (or empty if none needed).
+        """
+        with open(f"{script_dir}/../config/{file_config}", "r") as f:
+            info = json.load(f)
 
-    #         # Create a temporary client to call the clear_costmap service for all robots:
-    #         match = re.search(r"_(\d+)$", robot)
-    #         number = str(int(match.group(1)))
-    #         service_name = "turtlebot3_" + str(number) + "/move_base/clear_costmaps"
-    #         clear_costmap_client = rospy.ServiceProxy(service_name, Empty)
+        areas_connections = info.get("areas_connections", [])
 
-    #         clear_costmap_client()
+        # Build adjacency list: area -> [(neighbor_area, door_name)]
+        # Include ALL connections (including open_passage/open) for BFS pathfinding.
+        # Skip connections to "outdoor" since that's not a navigable area.
+        graph = {}
+        for conn in areas_connections:
+            areas = conn.get("connected_areas", [])
+            door = conn.get("connection", None)
+            if len(areas) != 2 or door is None:
+                continue
+            if "outdoor" in areas:
+                continue
+            a1, a2 = areas[0], areas[1]
+            graph.setdefault(a1, []).append((a2, door))
+            graph.setdefault(a2, []).append((a1, door))
 
-            
-    #         # Create a temporary publisher with the given topic
-    #         temp_pub = rospy.Publisher(topic, PoseStamped, queue_size=10)
-            
-    #         # Wait to register the publisher
-    #         rospy.sleep(0.5)
-            
-    #         goal_msg = PoseStamped()
+        # BFS to find shortest path (list of areas)
+        if robot_current_area not in graph or target_area not in graph:
+            logging.info(f"[Path] No graph data for {robot_current_area} or {target_area}, skipping door opening")
+            return "No doors needed (areas not connected by graph)"
 
-            
-    #         goal_msg.pose.position.x = float(area_x)
-    #         goal_msg.pose.position.y = float(area_y)
-    #         goal_msg.pose.position.z = 0.0
-    #         goal_msg.pose.orientation.x = 0.0
-    #         goal_msg.pose.orientation.y = 0.0
-    #         goal_msg.pose.orientation.z = 0.0
-    #         goal_msg.pose.orientation.w = 1.0 
-    #         goal_msg.header.stamp = rospy.Time.now()
-    #         goal_msg.header.frame_id = "map"
+        visited = {robot_current_area}
+        queue = deque([(robot_current_area, [robot_current_area])])
 
-    #         # Publish the goal message
-    #         temp_pub.publish(goal_msg)
-            
-    #         # Wait to transmit the message
-    #         rospy.sleep(0.5)
-    #         return f"{robot} sent to area {area}"
-        
-    #     else:
-    #         return f"wrong topic considered"
+        path_areas = None
+        while queue:
+            current, path = queue.popleft()
+            if current == target_area:
+                path_areas = path
+                break
+            for neighbor, _ in graph.get(current, []):
+                if neighbor not in visited:
+                    visited.add(neighbor)
+                    queue.append((neighbor, path + [neighbor]))
 
+        if path_areas is None or len(path_areas) < 2:
+            logging.info(f"[Path] No path found from {robot_current_area} to {target_area}")
+            return "No path found between areas"
 
-    # Funzione più robusta
-    # def send_robot_to_area(self, robot, area):
+        # Collect doors along the path (door between consecutive areas)
+        # Skip open_passage / open connections since they don't have physical doors.
+        doors_to_open = []
+        for i in range(len(path_areas) - 1):
+            a_from = path_areas[i]
+            a_to = path_areas[i + 1]
+            for neighbor, door in graph.get(a_from, []):
+                if neighbor == a_to and door not in ("open_passage", "open"):
+                    doors_to_open.append(door)
+                    break
 
-    #     with open("llm_interface/config/info.json", "r") as f:
-    #         info = json.load(f)
-        
-    #     robots_dict = info["ros_publishers"]["robots"]
-    #     robots_list = robots_dict.keys()
+        if not doors_to_open:
+            logging.info(f"[Path] No doors to open on path from {robot_current_area} to {target_area}")
+            return "All passages are open (no doors to open)"
 
-    #     areas_dict = info["areas"]
-    #     areas_list = areas_dict.keys()
+        logging.info(f"[Path] Opening doors {doors_to_open} along path: {' -> '.join(path_areas)}")
 
-    #     if robot in robots_list:    
-    #         if area in areas_list:
+        # Open all doors along the path using control_actuator-like logic
+        opened_doors = []
+        master = rosgraph.Master('/rospy')
+        services_info = master.getSystemState()[2]
+        ros_service_names_list = [s[0] for s in services_info]
 
-              
-    #             topic = robots_dict[robot]["ros_topic"]
-    #             area_x = areas_dict[area]["coordinates"]["x"]
-    #             area_y = areas_dict[area]["coordinates"]["y"]
+        # Map door names to their ROS service names
+        actuators = info.get("ros_services", {}).get("actuators", {})
+        for door_name in doors_to_open:
+            if door_name not in actuators:
+                opened_doors.append({"door": door_name, "success": False, "info": "Door not found in config"})
+                continue
 
-    #             # Create a temporary client to call the clear_costmap service for all robots:
-    #             match = re.search(r"_(\d+)$", robot)
-    #             number = str(int(match.group(1)))
-    #             service_name = "turtlebot3_" + str(number) + "/move_base/clear_costmaps"
-    #             clear_costmap_client = rospy.ServiceProxy(service_name, Empty)
+            ros_service_name = actuators[door_name]["ros_service_name"]
 
-    #             clear_costmap_client()
+            if ros_service_name not in ros_service_names_list:
+                opened_doors.append({"door": door_name, "success": False, "info": f"Service {ros_service_name} not available"})
+                continue
 
-                
-    #             # Create a temporary publisher with the given topic
-    #             temp_pub = rospy.Publisher(topic, PoseStamped, queue_size=10)
-                
-    #             # Wait to register the publisher
-    #             rospy.sleep(0.5)
-                
-    #             goal_msg = PoseStamped()
+            try:
+                rospy.wait_for_service(ros_service_name, timeout=5)
+                service_client = rospy.ServiceProxy(ros_service_name, doorStringCommand)
+                req = doorStringCommandRequest()
+                req.command = "open"
+                service_client(req)
+                opened_doors.append({"door": door_name, "success": True, "info": ""})
+                logging.info(f"[Path] Opened door {door_name} via {ros_service_name}")
+            except Exception as e:
+                opened_doors.append({"door": door_name, "success": False, "info": str(e)})
 
-                
-    #             goal_msg.pose.position.x = float(area_x)
-    #             goal_msg.pose.position.y = float(area_y)
-    #             goal_msg.pose.position.z = 0.0
-    #             goal_msg.pose.orientation.x = 0.0
-    #             goal_msg.pose.orientation.y = 0.0
-    #             goal_msg.pose.orientation.z = 0.0
-    #             goal_msg.pose.orientation.w = 1.0 
-    #             goal_msg.header.stamp = rospy.Time.now()
-    #             goal_msg.header.frame_id = "map"
-
-    #             # Publish the goal message
-    #             temp_pub.publish(goal_msg)
-                
-    #             # Wait to transmit the message
-    #             rospy.sleep(0.5)
-    #             return f"{robot} sent to area {area}"
-            
-    #         else:
-    #             return "Wrong area letter considered"
-    #     else:
-    #         return "Wrong robot name considered"
+        return json.dumps(opened_doors)
 
     def send_robots_to_area(self, robots_sequence):
-
-        with open(f"{script_dir}/../config/info.json", "r") as f:
+        with open(f"{script_dir}/../config/{file_config}", "r") as f:
             info = json.load(f)
 
         robots_dict = info["ros_publishers"]["robots"]
@@ -955,16 +660,37 @@ class ChatNode():
         areas_dict = info["areas"]
         areas_list = areas_dict.keys()
 
+        # Build robot current_area mapping
+        # We retrieve system state to know each robot's current area
+        # If system state is unavailable, fall back to showing a warning
+        robot_current_areas = {}
+        try:
+            system_state_str = self.retrieve_system_state()
+            system_state = json.loads(system_state_str)
+            for robot_name, robot_data in system_state.get("robots", {}).items():
+                robot_current_areas[robot_name] = robot_data.get("current_area", None)
+        except Exception as e:
+            logging.warning(f"Could not retrieve system state for current areas: {e}")
+
         robot_deployment_correctness = {}
-        
+
         for robot_to_deploy in robots_sequence:
             robot = robot_to_deploy.get("robot_to_send")
             area = robot_to_deploy.get("area_to_reach")
 
-            if robot in robots_list:    
+            if robot in robots_list:
                 if area in areas_list:
+                    # Before moving the robot, open doors along the path
+                    current_area = robot_current_areas.get(robot, None)
+                    if current_area and current_area != area:
+                        door_result = self._find_path_and_open_doors(current_area, area)
+                        logging.info(f"[Dispatch] Doors opened for {robot} from {current_area} to {area}: {door_result}")
+                        robot_deployment_correctness[f"{robot}_door_opening"] = door_result
+                    elif current_area == area:
+                        logging.info(f"[Dispatch] Robot {robot} is already in area {area}, no doors needed")
+                    else:
+                        logging.info(f"[Dispatch] Unknown current area for {robot}, skipping door opening")
 
-                
                     topic = robots_dict[robot]["ros_topic"]
                     area_x = areas_dict[area]["coordinates"]["x"]
                     area_y = areas_dict[area]["coordinates"]["y"]
@@ -977,38 +703,34 @@ class ChatNode():
 
                     clear_costmap_client()
 
-                    
                     # Create a temporary publisher with the given topic
                     temp_pub = rospy.Publisher(topic, PoseStamped, queue_size=10)
-                    
+
                     # Wait to register the publisher
                     rospy.sleep(0.5)
-                    
+
                     goal_msg = PoseStamped()
 
-                    
                     goal_msg.pose.position.x = float(area_x)
                     goal_msg.pose.position.y = float(area_y)
                     goal_msg.pose.position.z = 0.0
                     goal_msg.pose.orientation.x = 0.0
                     goal_msg.pose.orientation.y = 0.0
                     goal_msg.pose.orientation.z = 0.0
-                    goal_msg.pose.orientation.w = 1.0 
+                    goal_msg.pose.orientation.w = 1.0
                     goal_msg.header.stamp = rospy.Time.now()
-                    goal_msg.header.frame_id = f"{robot}/map"
+                    goal_msg.header.frame_id = "map"
 
                     # Publish the goal message
                     temp_pub.publish(goal_msg)
-                    
+
                     # Wait to transmit the message
                     rospy.sleep(0.5)
 
-                    # return f"{robot} sent to area {area}"
                     robot_deployment_correctness[robot] = {
                         "deployment_success": True,
                         "additional_info": None
                     }
-                
                 else:
                     robot_deployment_correctness[robot] = {
                         "deployment_success": False,
@@ -1016,20 +738,16 @@ class ChatNode():
                     }
             else:
                 robot_deployment_correctness[robot] = {
-                        "deployment_success": False,
-                        "additional_info": "Wrong robot name considered"
-                    }
-                
+                    "deployment_success": False,
+                    "additional_info": "Wrong robot name considered"
+                }
 
-            return f"Summary of robots deployments correctness: {json.dumps(robot_deployment_correctness)}" 
-
-
+        return f"Summary of robots deployments correctness: {json.dumps(robot_deployment_correctness)}"
 
     def display_cameras(self, cameras_names_list):
-        
-        with open(f"{script_dir}/../config/info.json", "r") as f:
+        with open(f"{script_dir}/../config/{file_config}", "r") as f:
             info = json.load(f)
-        
+
         sensors_dict = info["ros_subscribers"]["sensors"]
         cameras_list = sensors_dict.keys()
 
@@ -1037,34 +755,34 @@ class ChatNode():
         topics_list = []
 
         for camera_name in cameras_names_list:
-            camera_name = camera_name.lower()
+            camera_name_lower = camera_name.lower()
 
-            if camera_name in cameras_list:
-                topics_list.append(sensors_dict[camera_name]["ros_topic"])
-                camera_names_correctness[camera_name] = True
-            
+            if camera_name_lower in cameras_list:
+                topics_list.append(sensors_dict[camera_name_lower]["ros_topic"])
+                camera_names_correctness[camera_name_lower] = {
+                    "correctness": True,
+                    "reason": ""
+                }
             else:
-                camera_names_correctness[camera_name] = False    
-        
+                camera_names_correctness[camera_name_lower] = {
+                    "correctness": False,
+                    "reason": "wrong name"
+                }
+
         subprocess.Popen(["python3", f"{script_dir}/display_camera.py"] + topics_list)
 
         return f"Summary of cameras names correctness: {json.dumps(camera_names_correctness)}"
-        
-    
 
     def control_actuator(self, actuators_sequence):
-
         master = rosgraph.Master('/rospy')
         services_info = master.getSystemState()[2]  # [publishers, subscribers, services]
 
         # Estrai solo i nomi dei servizi
         ros_service_names_list = [service_info[0] for service_info in services_info]
 
-
         responses_list = []
 
         for actuator in actuators_sequence:
-
             ros_service_name = actuator.get("ros_service_name")
             command = actuator.get("command")
 
@@ -1072,366 +790,99 @@ class ChatNode():
                 try:
                     rospy.wait_for_service(ros_service_name, timeout=5)
                 except rospy.ROSException as e:
-                    rospy.logerr(f"Service {ros_service_name} not available: {e}")
                     response = {
-                        "ros_service_name" : ros_service_name,
-                        "success" : "false",
-                        "additional_info" : e
+                        "ros_service_name": ros_service_name,
+                        "success": "false",
+                        "additional_info": str(e)
                     }
                     responses_list.append(response)
                     continue
-                
+
                 try:
                     service_client = rospy.ServiceProxy(ros_service_name, doorStringCommand)
-                    
+
                     req = doorStringCommandRequest()
                     req.command = command
-                    
-                    # Effettua la chiamata sincrona al servizio e ne gestisci la risposta
+
                     resp = service_client(req)
 
                     response = {
-                        "ros_service_name" : ros_service_name,
-                        "success" : "true",
-                        "additional_info" : ""
+                        "ros_service_name": ros_service_name,
+                        "success": "true",
+                        "additional_info": ""
                     }
                     responses_list.append(response)
-                
+
                 except rospy.ServiceException as e:
-                    rospy.logerr(f"Failed call to service {ros_service_name}: {e}")
                     response = {
-                        "ros_service_name" : ros_service_name,
-                        "success" : "false",
-                        "additional_info" : e
+                        "ros_service_name": ros_service_name,
+                        "success": "false",
+                        "additional_info": str(e)
                     }
                     responses_list.append(response)
             else:
                 response = {
-                        "ros_service_name" : ros_service_name,
-                        "success" : "false",
-                        "additional_info" : "Wrong ros service name considered. Check again in the info.json file"
-                    }
+                    "ros_service_name": ros_service_name,
+                    "success": "false",
+                    "additional_info": f"Wrong ros service name considered. Check again in the {file_config} file"
+                }
                 responses_list.append(response)
-        
+
         return str(responses_list)
 
-    def retrieve_system_state(self):
-        response = self.retrieveSystemStateClient()
-        system_state = json.loads(response.system_state)
-
-        with open(f"{script_dir}/../config/info.json", "r") as f:
-            info = json.load(f)
-
-        areas_dict = info["areas"]
-    
-        
-        del system_state["robots_list_names"]
-        del system_state["sensors_list_names"]
-        del system_state["actuators_list_names"]
-
-        robots_name = system_state["robots"].keys()
-
-        for robot_name in robots_name:
-            
-            x, y, z = system_state["robots"][robot_name]["current_position"]
-   
-            for area_name, area_info in areas_dict.items():
-                x_range = area_info["coordinate_ranges"]["x"]
-                y_range = area_info["coordinate_ranges"]["y"]
-
-                if x_range["min"] <= x <= x_range["max"] and y_range["min"] <= y <= y_range["max"]:
-                    system_state["robots"][robot_name]["current_area"] = area_name
-                    break
-
-            del system_state["robots"][robot_name]["current_orientation"]
-        
-        del system_state["sensors"]
-
-
-        doors_name = system_state["actuators"].keys()
-
-        for door_name in doors_name:
-            del system_state["actuators"][door_name]["position"]
-        
-
-        return json.dumps(system_state)
 
 chatNode = ChatNode()
-
 
 app = Flask(__name__)
 app.secret_key = "supersegreta"
 
 socketio = SocketIO(app)
 
-
-
 DEFAULT_MESSAGE = chatNode.task_instructions
-DEFAULT_IMAGE = "static/uploads/building_plan.png"  
+DEFAULT_IMAGE = f"static/uploads/{file_building_plan}"
 
 
 @app.route("/")
 def index():
-    # Inizializza la sessione con il messaggio di default
     return render_template("index.html", default_message=DEFAULT_MESSAGE, default_image=DEFAULT_IMAGE)
-    
+
 
 @app.route("/chat", methods=["POST"])
 def chat():
-    data = request.json
-    user_message = data.get("message", "").strip()
-
-    print("User:")
-    print(f"{user_message}")
-
+    data = request.json or {}
+    user_message = (data.get("message") or "").strip()
     if not user_message:
         return jsonify({"error": "Messaggio vuoto"}), 400
-    
-    session["messages"].append({"role": "user", "content": user_message})
+
+    print(f"User message: {user_message}")
 
     try:
-        chatNode.client.beta.threads.messages.create(
-            thread_id=chatNode.thread.id,
-            role="user",
-            content=user_message
-        )
-
-        start_response_time = time.time()
-
-        chatNode.last_run = chatNode.client.beta.threads.runs.create_and_poll(
-            thread_id=chatNode.thread.id,
-            assistant_id=chatNode.assistant.id,
-            model = chatNode.model_to_use,
-        )
-
-        if chatNode.last_run.status == 'completed':
-            end_response_time = time.time()
-            inference_plan_time = end_response_time - start_response_time
-            print("Run completed")
-            print(f"Inference plan time: {inference_plan_time}")
-
-            messages = chatNode.client.beta.threads.messages.list(
-                thread_id=chatNode.thread.id
-            )
-            
-            message_dictionary = json.loads(messages.data[0].content[0].text.value)
-
-            print("AI:")         
-            assistant_reply = message_dictionary["content"]
-
-            if isinstance(assistant_reply,dict):
-                assistant_reply = assistant_reply["content"]
-
-            print(assistant_reply)
-
-
-            session["messages"].append({"role": "assistant", "content": assistant_reply})
-
-
-            response = {
-                "reply": assistant_reply,
-            }
-            return jsonify(response)
-        
-        elif chatNode.last_run.status == "requires_action":
-            end_response_time = time.time()
-            inference_action_time = end_response_time - start_response_time
-            print(f"Inference action time: {inference_action_time}")
-
-            while chatNode.last_run.status == 'requires_action':
-                # The while loop allows to perform sequential actions (multiple action steps) where the next action requires parameters proposed by the LLM based on the output of previous actions. 
-                # It allows to perform a single action, send the response to the LLM and obtain the parameters for the new action
-
-                # print("List of all function calls:")
-                # print(chatNode.last_run.required_action.submit_tool_outputs.tool_calls)
-
-                tool_outputs = []
-
-
-                # Loop through each tool required by a single action step (no information are returned to the LLM before finishing this sequence of actions)
-                for tool in chatNode.last_run.required_action.submit_tool_outputs.tool_calls:
-                    print("Considered function:")
-                    print(f"\t{tool.function.name}")
-                    print("Function arguments:")
-                    print(f"\t{tool.function.arguments}\n")
-
-                    # Extraction of the function arguments:
-                    args = json.loads(tool.function.arguments)
-                    
-
-                    # if tool.function.name == "send_robot_to_area":
-                        
-                    #     # Function execution
-                    #     # result = chatNode.send_robot_to_area(args["robot_to_send"], args["area_to_reach"], args["ros_topic"])
-                    #     result = chatNode.send_robot_to_area(args["robot_to_send"], args["area_to_reach"])
-
-                    #     # Serve per dire all'LLM che la funzione è stata eseguita
-                    #     tool_outputs.append({
-                    #     "tool_call_id": tool.id,
-                    #     "output": result
-                    #     })
-                    
-                    if tool.function.name == "send_robots_to_area":
-
-                        # Function execution
-                        # result = chatNode.send_robot_to_area(args["robot_to_send"], args["area_to_reach"], args["ros_topic"])
-                        result = chatNode.send_robots_to_area(args["robots_sequence"])
-
-                        # Serve per dire all'LLM che la funzione è stata eseguita
-                        tool_outputs.append({
-                        "tool_call_id": tool.id,
-                        "output": result
-                        })
-                    
-                    elif tool.function.name == "display_cameras":
-
-                        # Function execution
-                        result = chatNode.display_cameras(args["cameras_names_list"])
-
-                        # Serve per dire all'LLM che la funzione è stata eseguita
-                        tool_outputs.append({
-                        "tool_call_id": tool.id,
-                        "output": result
-                        })
-                    
-                    elif tool.function.name == "reset_sensors_activation":
-
-                        # Function execution
-                        result = chatNode.reset_sensors_activation()
-
-                        # Serve per dire all'LLM che la funzione è stata eseguita
-                        tool_outputs.append({
-                        "tool_call_id": tool.id,
-                        "output": result
-                        })
-
-                    elif tool.function.name == "control_actuator":
-
-                        # Function execution
-                        result = chatNode.control_actuator(args["actuators_sequence"])
-
-                        # Serve per dire all'LLM che la funzione è stata eseguita
-                        tool_outputs.append({
-                        "tool_call_id": tool.id,
-                        "output": result
-                        })
-                    
-                    elif tool.function.name == "retrieve_system_state":
-
-                        # Function execution
-                        result = chatNode.retrieve_system_state()
-
-                        # Serve per dire all'LLM che la funzione è stata eseguita
-                        tool_outputs.append({
-                        "tool_call_id": tool.id,
-                        "output": result
-                        })
-                    
-                    elif tool is None:
-                        continue
-
-                    else:
-                        print("No valid function call")
-                    
-
-                if tool_outputs:
-                    try:
-                        chatNode.last_run = chatNode.client.beta.threads.runs.submit_tool_outputs_and_poll(
-                            thread_id=chatNode.thread.id,
-                            run_id=chatNode.last_run.id,
-                            tool_outputs=tool_outputs
-                        )
-                        # print("Tool outputs submitted successfully.")
-                        # print("Run status after submission of the output:")
-                        # print(chatNode.last_run.status)
-                    except Exception as e:
-                        print("Failed to submit tool outputs:", e)
-                else:
-                    print("No tool outputs to submit.")
-                
-
-                
-
-            if chatNode.last_run.status == 'completed':
-                messages = chatNode.client.beta.threads.messages.list(
-                    thread_id=chatNode.thread.id
-                )
-            
-                message_dictionary = json.loads(messages.data[0].content[0].text.value)
-                print(message_dictionary)
-
-                assistant_reply = message_dictionary["content"]
-                
-                if isinstance(assistant_reply,dict):
-                    assistant_reply = assistant_reply["content"]
-
-                print(assistant_reply)
-                #final_decision = message_dictionary["final_decision"]
-
-                #rosPublisher.publish(final_decision)
-
-                session["messages"].append({"role": "assistant", "content": assistant_reply})
-
-
-                response = {
-                    "reply": assistant_reply,
-                    #"final_decision": final_decision,
-                }
-                return jsonify(response)
-
-
-            else:
-                print("Run not completed. Current status:")
-                print(chatNode.last_run.status)
-
-                print(chatNode.last_run.required_action.submit_tool_outputs.tool_calls)
-                return jsonify({"error": "Run not completed", "status": chatNode.last_run.status})
-
-        else:
-            print("Error in the response generation. Current status:")
-            print(chatNode.last_run.status)
-            return jsonify({"error": "Error in the response generation.", "status": chatNode.last_run.status})
-
+        assistant_reply = chatNode.chat(user_message)
+        if not assistant_reply:
+            return jsonify({"error": "Nessuna risposta dall'LLM (controlla i log)."}), 500
+        print(f"LLM response: {assistant_reply}")
+        return jsonify({"reply": assistant_reply})
     except Exception as e:
-        print(e)
         return jsonify({"error": str(e)}), 500
-    
 
 
 @app.route("/upload", methods=["POST"])
 def upload_image():
     if "image" not in request.files:
         return jsonify({"error": "Nessun file caricato"}), 400
-
     file = request.files["image"]
-
     if file.filename == "":
         return jsonify({"error": "Nome file non valido"}), 400
-
     filename = secure_filename(file.filename)
-    file_path = os.path.join(app.config["UPLOAD_FOLDER"], filename)
+    file_path = os.path.join(script_dir, "static", "uploads", filename)
     file.save(file_path)
-
     return jsonify({"image_url": f"{script_dir}/static/uploads/{filename}"})
-
 
 
 @app.route("/reset", methods=["POST"])
 def reset_chat():
     session.pop("messages", None)
     return jsonify({"message": "Chat resettata!"})
-
-
-
-# @app.route('/activate_robot', methods=['POST'])
-# def activate_robot():
-#     # Ottieni i dati dalla richiesta JSON
-#     data = request.get_json()
-#     response = data.get('response')
-
-#     chatNode.rosPublisher.publish(response)
-
-#     return jsonify({"status": "success", "response": response})
 
 
 if __name__ == "__main__":

@@ -1,0 +1,1191 @@
+#!/usr/bin/env python3
+
+from flask import Flask, render_template, request, jsonify, session
+import os
+from werkzeug.utils import secure_filename
+import rospy
+import actionlib.simple_action_server
+from std_msgs.msg import String
+from std_srvs.srv import Empty
+from geometry_msgs.msg import PoseStamped
+from llm_interface.srv import triggerGpt, triggerGptResponse, retrieveSystemState
+from llm_interface.msg import goalCheckerLLMAction, goalCheckerLLMResult, goalCheckerLLMFeedback
+from flask_socketio import SocketIO
+import json
+import time
+import logging
+import yaml
+import subprocess
+import re
+import rosgraph
+import math
+from gazebo_plugins.srv import doorStringCommand, doorStringCommandRequest
+import actionlib
+from collections import deque
+
+# PuLP for Mixed Integer Linear Programming
+import pulp
+
+script_dir = os.path.dirname(__file__)
+
+# Log conversation feedback to the terminal
+logging.basicConfig(level=logging.INFO, format="[%(levelname)s] %(message)s")
+
+# In-memory chat history (simple session) - kept for compatibility but not used by MILP
+session = {"messages": []}
+
+# Mode-based config
+if rospy.has_param("/markerVisualizationNode/mode"):
+    mode = rospy.get_param("/markerVisualizationNode/mode")
+else:
+    mode = "original"
+
+if mode == "original":
+    file_config = "info.json"
+    file_prompt = "prompts.yaml"
+    file_building_plan = "building_plan.png"
+else:
+    file_config = "info" + mode + ".json"
+    file_prompt = "prompts" + mode + ".yaml"
+    file_building_plan = "building_plan" + mode + ".png"
+
+print(f"[MIXILP] Using config: {file_config}")
+
+
+class MILPController:
+    """
+    Mixed Integer Linear Programming controller for surveillance robot dispatch.
+    Replaces the LLM-based decision making with mathematical optimization.
+    """
+
+    def __init__(self, config_path):
+        with open(config_path, "r") as f:
+            self.info = json.load(f)
+
+        self.areas = self.info.get("areas", {})
+        self.areas_connections = self.info.get("areas_connections", [])
+        self.robots_config = self.info.get("ros_publishers", {}).get("robots", {})
+        self.actuators_config = self.info.get("ros_services", {}).get("actuators", {})
+        self.sensors_config = self.info.get("ros_subscribers", {}).get("sensors", {})
+
+        # Build area graph for pathfinding
+        self._build_area_graph()
+
+    def _build_area_graph(self):
+        """Build adjacency list from areas_connections for BFS pathfinding."""
+        self.graph = {}  # area -> [(neighbor_area, door_name)]
+        for conn in self.areas_connections:
+            areas = conn.get("connected_areas", [])
+            door = conn.get("connection", None)
+            if len(areas) != 2 or door is None:
+                continue
+            if "outdoor" in areas:
+                continue
+            a1, a2 = areas[0], areas[1]
+            self.graph.setdefault(a1, []).append((a2, door))
+            self.graph.setdefault(a2, []).append((a1, door))
+
+    def find_shortest_path(self, start_area, target_area):
+        """
+        BFS to find shortest path (list of areas) from start_area to target_area.
+        Returns (path_areas, doors_along_path) or (None, None) if no path exists.
+        """
+        if start_area not in self.graph or target_area not in self.graph:
+            return None, None
+
+        visited = {start_area}
+        queue = deque([(start_area, [start_area])])
+
+        while queue:
+            current, path = queue.popleft()
+            if current == target_area:
+                # Collect doors along the path
+                doors = []
+                for i in range(len(path) - 1):
+                    a_from = path[i]
+                    a_to = path[i + 1]
+                    for neighbor, door in self.graph.get(a_from, []):
+                        if neighbor == a_to and door not in ("open_passage", "open"):
+                            doors.append(door)
+                            break
+                return path, doors
+            for neighbor, _ in self.graph.get(current, []):
+                if neighbor not in visited:
+                    visited.add(neighbor)
+                    queue.append((neighbor, path + [neighbor]))
+
+        return None, None
+
+    def get_area_for_position(self, x, y):
+        """Determine which area a position (x, y) belongs to."""
+        for area_name, area_info in self.areas.items():
+            x_range = area_info["coordinate_ranges"]["x"]
+            y_range = area_info["coordinate_ranges"]["y"]
+            if x_range["min"] <= x <= x_range["max"] and y_range["min"] <= y <= y_range["max"]:
+                return area_name
+        return None
+
+    def compute_distance(self, x1, y1, x2, y2):
+        """Euclidean distance between two points."""
+        return math.sqrt((x1 - x2) ** 2 + (y1 - y2) ** 2)
+
+    def solve_robot_assignment(self, system_state):
+        """
+        MILP formulation for assigning robots to areas that need inspection.
+        Guarantees at least one robot is assigned if there are any target areas
+        and any robots available.
+
+        ─────────────────────────────────────────────────────────────────────
+        MATHEMATICAL FORMULATION
+        ─────────────────────────────────────────────────────────────────────
+
+        SETS:
+            R = {r₁, r₂, ..., rₘ}  set of available robots
+            A = {a₁, a₂, ..., aₙ}  set of areas to inspect (from activated sensors)
+
+        PARAMETERS:
+            d[r][a] = Euclidean distance from robot r to area center a
+                      d[r][a] = √[(x_r − x_a)² + (y_r − y_a)²]
+
+        DECISION VARIABLES:
+            x[r][a] ∈ {0, 1}  1 if robot r is assigned to area a, 0 otherwise
+
+        OBJECTIVE FUNCTION (MINIMIZE TOTAL TRAVEL DISTANCE):
+            min  Σ   Σ   d[r][a] · x[r][a]
+                r∈R  a∈A
+
+        CONSTRAINTS:
+            (1) Each robot → at most 1 area:
+                    Σ   x[r][a] ≤ 1        ∀ r ∈ R
+                   a∈A
+
+            (2) Each area  → at most 1 robot:
+                    Σ   x[r][a] ≤ 1        ∀ a ∈ A
+                   r∈R
+
+            (3) Path feasibility (pre-solved):
+                    x[r][a] = 0  if BFS finds no path from robot r's current area to area a
+
+            (4) Battery threshold (pre-filtered):
+                    x[r][a] = 0  if robot r has battery ≤ 20%
+
+            (5) Autonomous dispatch (at least one assignment):
+                    Σ   Σ   x[r][a] ≥ 1
+                   r∈R  a∈A
+
+        ─────────────────────────────────────────────────────────────────────
+        Returns: list of dicts [{"robot_to_send": r, "area_to_reach": a}, ...]
+        """
+        robots = system_state.get("robots", {})
+        target_areas = system_state.get("areas_to_inspect", [])
+
+        if not robots or not target_areas:
+            return []
+
+        robot_names = list(robots.keys())
+        area_names = list(target_areas)
+
+        # Filter robots with sufficient battery
+        valid_robots = []
+        for r in robot_names:
+            battery = robots[r].get("battery", 0)
+            if battery is not None and battery > 20:
+                valid_robots.append(r)
+
+        if not valid_robots:
+            # Fallback: use all robots even with low battery
+            valid_robots = robot_names
+
+        # Precompute distances and path feasibility
+        robot_positions = {}
+        robot_current_areas = {}
+        for r in valid_robots:
+            pos = robots[r].get("current_position", (0, 0, 0))
+            robot_positions[r] = (pos[0], pos[1])
+            robot_current_areas[r] = robots[r].get("current_area", None)
+
+        area_centers = {}
+        for a in area_names:
+            if a in self.areas:
+                area_centers[a] = (
+                    self.areas[a]["coordinates"]["x"],
+                    self.areas[a]["coordinates"]["y"],
+                )
+
+        # Build distance matrix and feasibility matrix
+        distances = {}
+        feasible = {}
+        for r in valid_robots:
+            for a in area_names:
+                if r in robot_positions and a in area_centers:
+                    x1, y1 = robot_positions[r]
+                    x2, y2 = area_centers[a]
+                    distances[(r, a)] = self.compute_distance(x1, y1, x2, y2)
+
+                    # Check path feasibility
+                    current_area = robot_current_areas.get(r)
+                    if current_area and current_area != a:
+                        path, _ = self.find_shortest_path(current_area, a)
+                        feasible[(r, a)] = path is not None
+                    elif current_area == a:
+                        feasible[(r, a)] = True
+                    else:
+                        feasible[(r, a)] = True
+                else:
+                    distances[(r, a)] = 1e6
+                    feasible[(r, a)] = False
+
+        # Log the full MILP formulation with actual values
+        milp_formulation_str = (
+            "\n═══════════════════════════════════════════════════════════\n"
+            "  MILP — ROBOT AREA ASSIGNMENT\n"
+            "═══════════════════════════════════════════════════════════\n"
+            f"  Sets:\n"
+            f"    R = {valid_robots}\n"
+            f"    A = {area_names}\n"
+            "\n"
+            f"  Distance matrix d[r][a] (Euclidean):\n"
+        )
+        for r in valid_robots:
+            for a in area_names:
+                d_val = distances.get((r, a), "∞")
+                f_val = "✓" if feasible.get((r, a), False) else "✗"
+                milp_formulation_str += f"    d[{r}][{a}] = {d_val:>8.2f}  [{f_val}]\n"
+
+        milp_formulation_str += (
+            "\n"
+            "  Decision variables:\n"
+            "    x[r][a] ∈ {0, 1}   ∀ r ∈ R, a ∈ A\n"
+            "\n"
+            "  Objective — Minimize total travel distance:\n"
+            "    min  Σ  Σ  d[r][a] · x[r][a]\n"
+            "         r∈R a∈A\n"
+        )
+        # Print actual objective terms
+        obj_terms = []
+        for (r, a) in distances:
+            if feasible.get((r, a), False):
+                obj_terms.append(f"    {distances[(r, a)]:.2f}·x[{r}][{a}]")
+        if obj_terms:
+            milp_formulation_str += "    = min( " + " + ".join(obj_terms) + " )\n"
+
+        milp_formulation_str += (
+            "\n"
+            "  Constraints:\n"
+            "    (1) Each robot → at most 1 area:\n"
+        )
+        for r in valid_robots:
+            vars_for_r = [f"x[{r}][{a}]" for a in area_names if (r, a) in distances and feasible.get((r, a), False)]
+            if vars_for_r:
+                milp_formulation_str += f"        {' + '.join(vars_for_r)} ≤ 1\n"
+
+        milp_formulation_str += "    (2) Each area → at most 1 robot:\n"
+        for a in area_names:
+            vars_for_a = [f"x[{r}][{a}]" for r in valid_robots if (r, a) in distances and feasible.get((r, a), False)]
+            if vars_for_a:
+                milp_formulation_str += f"        {' + '.join(vars_for_a)} ≤ 1\n"
+
+        milp_formulation_str += (
+            "    (3) Autonomous dispatch (at least one robot must be dispatched):\n"
+        )
+        all_vars = [f"x[{r}][{a}]" for (r, a) in distances if feasible.get((r, a), False)]
+        if all_vars:
+            milp_formulation_str += f"        {' + '.join(all_vars)} ≥ 1\n"
+
+        milp_formulation_str += (
+            "    (4) Path feasibility:  x[r][a] = 0 if no BFS path exists (pre-filtered)\n"
+            "    (5) Battery threshold: x[r][a] = 0 if battery ≤ 20% (pre-filtered)\n"
+            "═══════════════════════════════════════════════════════════"
+        )
+        logging.info(milp_formulation_str)
+
+        # Create MILP problem
+        prob = pulp.LpProblem("Robot_Area_Assignment", pulp.LpMinimize)
+
+        # Decision variables
+        x = {}
+        for r in valid_robots:
+            for a in area_names:
+                if feasible.get((r, a), False):
+                    x[(r, a)] = pulp.LpVariable(f"x_{r}_{a}", cat=pulp.LpBinary)
+
+        # If no feasible assignments exist, return empty (caller will use fallback)
+        if not x:
+            logging.warning("[MILP] No feasible robot-area assignments found")
+            return []
+
+        # Objective: minimize total distance
+        prob += pulp.lpSum(
+            distances[(r, a)] * x[(r, a)]
+            for (r, a) in x.keys()
+        )
+
+        # Constraint: each robot assigned to at most 1 area
+        for r in valid_robots:
+            prob += pulp.lpSum(
+                x[(r, a)] for a in area_names if (r, a) in x
+            ) <= 1
+
+        # Constraint: each area gets at most 1 robot
+        for a in area_names:
+            prob += pulp.lpSum(
+                x[(r, a)] for r in valid_robots if (r, a) in x
+            ) <= 1
+
+        # AUTONOMOUS CONSTRAINT: at least one robot must be assigned
+        # This ensures the MILP always dispatches at least one robot
+        prob += pulp.lpSum(
+            x[(r, a)] for (r, a) in x.keys()
+        ) >= 1
+
+        # Solve
+        prob.solve(pulp.PULP_CBC_CMD(msg=False))
+
+        # Extract solution
+        assignment = []
+        for (r, a) in x.keys():
+            if pulp.value(x[(r, a)]) == 1:
+                assignment.append({"robot_to_send": r, "area_to_reach": a})
+
+        # Log the solution
+        solution_str = "\n═══════════════════════════════════════════════════════════\n"
+        solution_str += "  MILP — SOLUTION\n"
+        solution_str += "═══════════════════════════════════════════════════════════\n"
+        solution_str += f"  Status: {pulp.LpStatus[prob.status]}\n"
+        solution_str += f"  Objective value (total distance): {pulp.value(prob.objective):.2f}\n"
+        solution_str += "  Assignments:\n"
+        for item in assignment:
+            solution_str += f"    {item['robot_to_send']} → {item['area_to_reach']}\n"
+        if not assignment:
+            solution_str += "    (no assignment — fallback will be used)\n"
+        solution_str += "═══════════════════════════════════════════════════════════"
+        logging.info(solution_str)
+
+        return assignment
+
+    def find_nearest_robot(self, target_area, robots_dict):
+        """
+        Fallback method: find the nearest robot to a target area using
+        Euclidean distance from robot position to area center.
+        Returns (robot_name, distance) or (None, None) if no robots available.
+        """
+        if target_area not in self.areas:
+            return None, None
+
+        area_center = self.areas[target_area]["coordinates"]
+        ax, ay = area_center["x"], area_center["y"]
+
+        nearest_robot = None
+        nearest_dist = float("inf")
+
+        for robot_name, robot_data in robots_dict.items():
+            pos = robot_data.get("current_position", None)
+            if pos is None:
+                continue
+            x, y = pos[0], pos[1]
+            dist = self.compute_distance(x, y, ax, ay)
+            if dist < nearest_dist:
+                nearest_dist = dist
+                nearest_robot = robot_name
+
+        return nearest_robot, nearest_dist
+
+    def solve_door_control(self, robots_sequence, system_state):
+        """
+        Determine which doors to open for each robot's path.
+        Uses BFS pathfinding (deterministic) rather than MILP since
+        door control is a pathfinding problem, not an optimization one.
+
+        Returns: dict mapping robot names to door opening results
+        """
+        results = {}
+        for item in robots_sequence:
+            robot = item.get("robot_to_send")
+            area = item.get("area_to_reach")
+
+            current_area = None
+            if robot in system_state.get("robots", {}):
+                current_area = system_state["robots"][robot].get("current_area", None)
+
+            if current_area and current_area != area:
+                path, doors = self.find_shortest_path(current_area, area)
+                if doors:
+                    results[f"{robot}_door_opening"] = {
+                        "path": " -> ".join(path) if path else "unknown",
+                        "doors_to_open": doors,
+                        "success": True
+                    }
+                else:
+                    results[f"{robot}_door_opening"] = {
+                        "path": " -> ".join(path) if path else "unknown",
+                        "doors_to_open": [],
+                        "success": True,
+                        "info": "No doors to open (open passages only)"
+                    }
+            elif current_area == area:
+                results[f"{robot}_door_opening"] = {
+                    "info": f"Robot {robot} is already in area {area}",
+                    "doors_to_open": [],
+                    "success": True
+                }
+            else:
+                results[f"{robot}_door_opening"] = {
+                    "info": f"Unknown current area for {robot}",
+                    "doors_to_open": [],
+                    "success": False
+                }
+
+        return results
+
+    def solve_area_lockdown(self, area_to_lock, system_state):
+        """
+        MILP formulation for area lockdown.
+        Determine which doors to close to isolate an area.
+
+        Decision variables:
+        - y[d] = 1 if door d should be closed, 0 otherwise
+
+        Objective: Minimize number of doors to close (minimal lockdown)
+
+        Constraints:
+        - All doors connecting the area to other areas must be closed
+        - If a robot is inside the area, leave at least one door open for exit
+
+        Returns: list of door names to close
+        """
+        if area_to_lock not in self.areas:
+            return []
+
+        # Find all doors connected to this area
+        connected_doors = set()
+        for conn in self.areas_connections:
+            areas = conn.get("connected_areas", [])
+            door = conn.get("connection", None)
+            if door in ("open_passage", "open"):
+                continue
+            if area_to_lock in areas and door:
+                connected_doors.add(door)
+
+        if not connected_doors:
+            return []  # Area has open passages, cannot be locked
+
+        # Check if a robot is inside the area
+        robot_inside = False
+        for robot_name, robot_data in system_state.get("robots", {}).items():
+            if robot_data.get("current_area") == area_to_lock:
+                robot_inside = True
+                break
+
+        # Create MILP problem
+        prob = pulp.LpProblem("Area_Lockdown", pulp.LpMinimize)
+
+        # Decision variables
+        y = {}
+        for d in connected_doors:
+            y[d] = pulp.LpVariable(f"close_{d}", cat=pulp.LpBinary)
+
+        # Objective: minimize number of doors to close
+        prob += pulp.lpSum(y[d] for d in y.keys())
+
+        # Constraint: close all doors (or all but one if robot inside)
+        if robot_inside and len(connected_doors) > 1:
+            # Leave at least one door open for robot exit
+            prob += pulp.lpSum(y[d] for d in y.keys()) >= len(connected_doors) - 1
+        else:
+            # Close all doors
+            for d in y.keys():
+                prob += y[d] == 1
+
+        # Solve
+        prob.solve(pulp.PULP_CBC_CMD(msg=False))
+
+        # Extract solution
+        doors_to_close = []
+        for d in y.keys():
+            if pulp.value(y[d]) == 1:
+                doors_to_close.append(d)
+
+        logging.info(f"[MILP] Area lockdown for {area_to_lock}: close doors {doors_to_close}")
+        return doors_to_close
+
+
+class MILPNode:
+    """
+    ROS node that uses Mixed Integer Linear Programming (MILP) for
+    surveillance decision-making 
+    """
+
+    def __init__(self):
+        rospy.init_node("MILPNode", anonymous=True)
+        self.rosPublisher = rospy.Publisher("assistant_message", String, queue_size=10)
+
+        self.rosServer = rospy.Service("/alert", triggerGpt, self.handleAlert)
+        self.robotGoalCheckerServer = actionlib.SimpleActionServer(
+            "/robot_goal_checker",
+            goalCheckerLLMAction,
+            self.handleRobotGoalChecker,
+            auto_start=False,
+        )
+        self.robotGoalCheckerServer.start()
+
+        self.retrieveSystemStateClient = rospy.ServiceProxy("/retrieve_system_state", retrieveSystemState)
+        self.resetSensorsActivationClient = rospy.ServiceProxy("/resetSensorActivation", Empty)
+
+        # Load config
+        config_path = os.path.join(script_dir, "..", "config", file_config)
+        self.milp = MILPController(config_path)
+
+        # Load task instructions from yaml (for display purposes only)
+        with open(f"{script_dir}/../config/{file_prompt}") as f:
+            prompts_dict = yaml.load(f, Loader=yaml.SafeLoader)
+        prompt_type = "autonomous" if "autonomous" in prompts_dict else "man_in_the_loop"
+        self.task_instructions = prompts_dict[prompt_type]
+
+        print("MILPNode initialized (using Mixed Integer Linear Programming)")
+
+    def _get_system_state_dict(self):
+        """Retrieve and parse system state from the data mediator."""
+        try:
+            response = self.retrieveSystemStateClient()
+            system_state = json.loads(response.system_state)
+        except Exception as e:
+            logging.warning(f"[MILP] Could not retrieve system state: {e}")
+            return {}
+
+        with open(f"{script_dir}/../config/{file_config}", "r") as f:
+            info = json.load(f)
+        areas_dict = info.get("areas", {})
+
+        system_state.pop("robots_list_names", None)
+        system_state.pop("sensors_list_names", None)
+        system_state.pop("actuators_list_names", None)
+
+        # Determine current area for each robot
+        for robot_name, robot_data in system_state.get("robots", {}).items():
+            x, y, z = robot_data.get("current_position", (0, 0, 0))
+            for area_name, area_info in areas_dict.items():
+                x_range = area_info["coordinate_ranges"]["x"]
+                y_range = area_info["coordinate_ranges"]["y"]
+                if x_range["min"] <= x <= x_range["max"] and y_range["min"] <= y <= y_range["max"]:
+                    system_state["robots"][robot_name]["current_area"] = area_name
+                    break
+            system_state["robots"][robot_name].pop("current_orientation", None)
+
+        # Keep sensor positions
+        for sensor_info in system_state.get("sensors", {}).values():
+            sensor_info.pop("orientation", None)
+        for door_name, door_info in system_state.get("actuators", {}).items():
+            door_info.pop("state", None)
+
+        return system_state
+
+    def _open_doors_along_path(self, doors_to_open):
+        """Open a list of doors via ROS service calls."""
+        master = rosgraph.Master('/rospy')
+        services_info = master.getSystemState()[2]
+        ros_service_names_list = [s[0] for s in services_info]
+
+        opened_doors = []
+        with open(f"{script_dir}/../config/{file_config}", "r") as f:
+            info = json.load(f)
+        actuators = info.get("ros_services", {}).get("actuators", {})
+
+        for door_name in doors_to_open:
+            if door_name not in actuators:
+                opened_doors.append({"door": door_name, "success": False, "info": "Door not found in config"})
+                continue
+
+            ros_service_name = actuators[door_name]["ros_service_name"]
+
+            if ros_service_name not in ros_service_names_list:
+                opened_doors.append({"door": door_name, "success": False, "info": f"Service {ros_service_name} not available"})
+                continue
+
+            try:
+                rospy.wait_for_service(ros_service_name, timeout=5)
+                service_client = rospy.ServiceProxy(ros_service_name, doorStringCommand)
+                req = doorStringCommandRequest()
+                req.command = "open"
+                service_client(req)
+                opened_doors.append({"door": door_name, "success": True, "info": ""})
+                logging.info(f"[MILP] Opened door {door_name} via {ros_service_name}")
+            except Exception as e:
+                opened_doors.append({"door": door_name, "success": False, "info": str(e)})
+
+        return opened_doors
+
+    def _close_doors(self, doors_to_close):
+        """Close a list of doors via ROS service calls."""
+        master = rosgraph.Master('/rospy')
+        services_info = master.getSystemState()[2]
+        ros_service_names_list = [s[0] for s in services_info]
+
+        closed_doors = []
+        with open(f"{script_dir}/../config/{file_config}", "r") as f:
+            info = json.load(f)
+        actuators = info.get("ros_services", {}).get("actuators", {})
+
+        for door_name in doors_to_close:
+            if door_name not in actuators:
+                closed_doors.append({"door": door_name, "success": False, "info": "Door not found in config"})
+                continue
+
+            ros_service_name = actuators[door_name]["ros_service_name"]
+
+            if ros_service_name not in ros_service_names_list:
+                closed_doors.append({"door": door_name, "success": False, "info": f"Service {ros_service_name} not available"})
+                continue
+
+            try:
+                rospy.wait_for_service(ros_service_name, timeout=5)
+                service_client = rospy.ServiceProxy(ros_service_name, doorStringCommand)
+                req = doorStringCommandRequest()
+                req.command = "close"
+                service_client(req)
+                closed_doors.append({"door": door_name, "success": True, "info": ""})
+                logging.info(f"[MILP] Closed door {door_name} via {ros_service_name}")
+            except Exception as e:
+                closed_doors.append({"door": door_name, "success": False, "info": str(e)})
+
+        return closed_doors
+
+    def _send_robot_to_area(self, robot, area):
+        """Send a single robot to a target area by publishing a navigation goal."""
+        with open(f"{script_dir}/../config/{file_config}", "r") as f:
+            info = json.load(f)
+
+        robots_dict = info["ros_publishers"]["robots"]
+        areas_dict = info["areas"]
+
+        if robot not in robots_dict:
+            return {"deployment_success": False, "additional_info": "Wrong robot name considered"}
+        if area not in areas_dict:
+            return {"deployment_success": False, "additional_info": "Wrong area letter considered"}
+
+        topic = robots_dict[robot]["ros_topic"]
+        area_x = areas_dict[area]["coordinates"]["x"]
+        area_y = areas_dict[area]["coordinates"]["y"]
+
+        # Clear costmap
+        match = re.search(r"_(\d+)$", robot)
+        if match:
+            number = str(int(match.group(1)))
+            service_name = "turtlebot3_" + str(number) + "/move_base/clear_costmaps"
+            try:
+                clear_costmap_client = rospy.ServiceProxy(service_name, Empty)
+                clear_costmap_client()
+            except Exception as e:
+                logging.warning(f"[MILP] Could not clear costmap for {robot}: {e}")
+
+        # Publish goal
+        temp_pub = rospy.Publisher(topic, PoseStamped, queue_size=10)
+        rospy.sleep(0.5)
+
+        goal_msg = PoseStamped()
+        goal_msg.pose.position.x = float(area_x)
+        goal_msg.pose.position.y = float(area_y)
+        goal_msg.pose.position.z = 0.0
+        goal_msg.pose.orientation.x = 0.0
+        goal_msg.pose.orientation.y = 0.0
+        goal_msg.pose.orientation.z = 0.0
+        goal_msg.pose.orientation.w = 1.0
+        goal_msg.header.stamp = rospy.Time.now()
+        goal_msg.header.frame_id = "map"
+
+        temp_pub.publish(goal_msg)
+        rospy.sleep(0.5)
+
+        return {"deployment_success": True, "additional_info": None}
+
+    def handleAlert(self, req):
+        """
+        Handle sensor activation alerts using MILP-based decision making.
+        here i replace the LLM-based handleAlert from the previous version.
+        """
+        if not req or not getattr(req, "alert_info", None):
+            return triggerGptResponse("Failed")
+
+        try:
+            request_info = json.loads(req.alert_info)
+        except Exception:
+            return triggerGptResponse("Failed")
+
+        with open(f"{script_dir}/../config/{file_config}", "r") as f:
+            info = json.load(f)
+
+        areas_dict = info.get("areas", {})
+        request_info.pop("robots_list_names", None)
+        request_info.pop("sensors_list_names", None)
+        request_info.pop("actuators_list_names", None)
+
+        # Determine current area for each robot
+        for robot_name, robot_info in request_info.get("robots", {}).items():
+            x, y, _ = robot_info.get("current_position", (0, 0, 0))
+            for area_name, area_info in areas_dict.items():
+                x_range = area_info["coordinate_ranges"]["x"]
+                y_range = area_info["coordinate_ranges"]["y"]
+                if x_range["min"] <= x <= x_range["max"] and y_range["min"] <= y <= y_range["max"]:
+                    request_info["robots"][robot_name]["current_area"] = area_name
+                    break
+            request_info["robots"][robot_name].pop("current_orientation", None)
+
+        # Calculate distances between robots and areas
+        distance_analysis = {}
+        robots_positions = {}
+        for robot_name, robot_info in request_info.get("robots", {}).items():
+            x, y, _ = robot_info.get("current_position", (0, 0, 0))
+            robots_positions[robot_name] = (x, y)
+            distance_analysis[robot_name] = {}
+            for area_name, area_info in areas_dict.items():
+                area_x = area_info["coordinates"]["x"]
+                area_y = area_info["coordinates"]["y"]
+                dist = math.sqrt((x - area_x) ** 2 + (y - area_y) ** 2)
+                distance_analysis[robot_name][area_name] = round(dist, 2)
+
+        # Calculate robot-to-robot distances
+        robot_pairs_distances = {}
+        robot_names_list = list(robots_positions.keys())
+        for i, robot1 in enumerate(robot_names_list):
+            for robot2 in robot_names_list[i+1:]:
+                x1, y1 = robots_positions[robot1]
+                x2, y2 = robots_positions[robot2]
+                dist = math.sqrt((x1 - x2) ** 2 + (y1 - y2) ** 2)
+                robot_pairs_distances[f"{robot1}_to_{robot2}"] = round(dist, 2)
+
+        # Clean up sensor/door data
+        for sensor_info in request_info.get("sensors", {}).values():
+            sensor_info.pop("orientation", None)
+        for door_info in request_info.get("actuators", {}).values():
+            door_info.pop("state", None)
+
+        # ---- MILP-BASED DECISION MAKING ----
+        # Step 1: Identify affected areas from activated sensors
+        activated_sensors = request_info.get("activated_sensors", [])
+        affected_areas = set()
+        for area_name, area_info in areas_dict.items():
+            sensors = area_info.get("sensors", [])
+            # Normalize sensor names for comparison
+            sensors_lower = [s.lower() for s in sensors]
+            for s in activated_sensors:
+                if s.lower() in sensors_lower:
+                    affected_areas.add(area_name)
+                # If a robot detected the actor, map robot to its area
+                elif isinstance(s, str) and s.startswith("turtlebot") and s in request_info.get("robots", {}):
+                    robot_pos = request_info["robots"].get(s, {}).get("current_position", None)
+                    if robot_pos:
+                        x_r, y_r, _ = robot_pos
+                        x_range = area_info["coordinate_ranges"]["x"]
+                        y_range = area_info["coordinate_ranges"]["y"]
+                        if x_range["min"] <= x_r <= x_range["max"] and y_range["min"] <= y_r <= y_range["max"]:
+                            affected_areas.add(area_name)
+
+        logging.info(f"[MILP] Activated sensors: {activated_sensors}")
+        logging.info(f"[MILP] Affected areas: {affected_areas}")
+
+        # Step 2: Use MILP to assign robots to affected areas
+        system_state_for_milp = {
+            "robots": request_info.get("robots", {}),
+            "areas_to_inspect": list(affected_areas)
+        }
+
+        robots_sequence = self.milp.solve_robot_assignment(system_state_for_milp)
+
+        # AUTONOMOUS FALLBACK: If MILP returns no assignment (edge case),
+        # use nearest-robot heuristic to guarantee dispatch
+        if not robots_sequence and affected_areas:
+            logging.info("[MILP] MILP returned empty — using nearest-robot fallback")
+            for target_area in affected_areas:
+                nearest_robot, dist = self.milp.find_nearest_robot(
+                    target_area, request_info.get("robots", {})
+                )
+                if nearest_robot:
+                    robots_sequence.append({
+                        "robot_to_send": nearest_robot,
+                        "area_to_reach": target_area
+                    })
+                    logging.info(f"[MILP] Fallback: {nearest_robot} -> {target_area} (dist={dist})")
+
+        # Step 3: Open doors along paths and dispatch robots (AUTONOMOUS — no operator needed)
+        dispatch_results = []
+        if robots_sequence:
+            # Get door opening plan from MILP
+            door_plan = self.milp.solve_door_control(robots_sequence, request_info)
+
+            # Open doors first
+            for key, door_info in door_plan.items():
+                doors = door_info.get("doors_to_open", [])
+                if doors:
+                    result = self._open_doors_along_path(doors)
+                    dispatch_results.append({key: result})
+
+            # Then dispatch robots
+            for item in robots_sequence:
+                robot = item.get("robot_to_send")
+                area = item.get("area_to_reach")
+                result = self._send_robot_to_area(robot, area)
+                dispatch_results.append({f"{robot}_to_{area}": result})
+        else:
+            logging.warning("[MILP] No robots available to dispatch for alert")
+
+        # Step 4: Build MILP decision summary and emit to UI
+        milp_summary = {
+            "decision_type": "MILP_optimized",
+            "autonomous_dispatch": True,
+            "activated_sensors": activated_sensors,
+            "affected_areas": list(affected_areas),
+            "robot_assignment": robots_sequence,
+            "distance_analysis": {
+                "robot_to_areas": distance_analysis,
+                "robot_to_robot": robot_pairs_distances
+            },
+            "dispatch_results": dispatch_results
+        }
+
+        summary_str = json.dumps(milp_summary, indent=2)
+        logging.info(f"[MILP] Autonomous dispatch decision:\n{summary_str}")
+
+        # Emit to web UI
+        try:
+            socketio.emit("new_message", {
+                "role": "assistant",
+                "content": f"[MILP] 🚨 Alert processed — Autonomous Dispatch:\n```json\n{summary_str}\n```"
+            })
+        except Exception:
+            pass
+
+        return triggerGptResponse("Success")
+
+    def handleRobotGoalChecker(self, goal):
+        """
+        Handle robot arrival reports.
+        When a robot reaches its target area, automatically reset all sensors.
+        """
+        result = goalCheckerLLMResult()
+        if not goal or not getattr(goal, "message_for_LLM", None):
+            result.success = "Function handleRobotGoalChecker: No message received from robot"
+            self.robotGoalCheckerServer.set_succeeded(result)
+            return
+
+        robot_message = goal.message_for_LLM
+        logging.info(f"[MILP] 🎯 Robot arrived at target area. Report: {robot_message}")
+
+        # AUTOMATICALLY RESET ALL SENSORS when the robot reaches its destination
+        try:
+            self.resetSensorsActivationClient()
+            logging.info("[MILP] ✅ All sensors reset after robot arrival")
+            sensor_reset_status = "All sensors deactivated successfully"
+        except Exception as e:
+            logging.warning(f"[MILP] ⚠️ Could not reset sensors: {e}")
+            sensor_reset_status = f"Sensor reset failed: {e}"
+
+        # Parse the robot message to extract area info
+        try:
+            report_data = json.loads(robot_message)
+        except Exception:
+            report_data = {"raw": robot_message}
+
+        # Build response
+        milp_response = {
+            "robot_report_processed": True,
+            "method": "MILP",
+            "sensors_reset": sensor_reset_status,
+            "next_action": "awaiting_operator_decision"
+        }
+
+        response_str = json.dumps(milp_response)
+
+        try:
+            socketio.emit("new_message", {
+                "role": "assistant",
+                "content": (
+                    f"[MILP] 🤖 Robot arrived at target area.\n"
+                    f"   • Report: {robot_message}\n"
+                    f"   • Sensors: {sensor_reset_status}"
+                )
+            })
+        except Exception:
+            pass
+
+        result.success = f"Robot arrived — sensors reset automatically by MILP controller"
+        self.robotGoalCheckerServer.set_succeeded(result)
+
+    def chat(self, user_message: str) -> str:
+        """
+        Handle a user chat message.
+        we interpret commands deterministically.
+        """
+        user_message_lower = user_message.lower().strip()
+
+        # Parse common commands
+        response = ""
+
+        if "state" in user_message_lower or "status" in user_message_lower:
+            # Retrieve and return system state
+            system_state = self._get_system_state_dict()
+            response = f"[MILP] Current system state:\n```json\n{json.dumps(system_state, indent=2)}\n```"
+
+        elif "reset" in user_message_lower or "deactivate" in user_message_lower:
+            # Reset sensors
+            try:
+                self.resetSensorsActivationClient()
+                response = "[MILP] All sensors deactivated."
+            except Exception as e:
+                response = f"[MILP] Error deactivating sensors: {e}"
+
+        elif "help" in user_message_lower or "command" in user_message_lower:
+            response = (
+                "[MILP] Available commands:\n"
+                "- 'status' or 'state': Get current system state\n"
+                "- 'reset' or 'deactivate': Deactivate all sensors\n"
+                "- 'send [robot] to [area]': Send a robot to an area\n"
+                "- 'open [door]': Open a specific door\n"
+                "- 'close [door]': Close a specific door\n"
+                "- 'lockdown [area]': Lock down an area\n"
+                "- 'help': Show this help message"
+            )
+
+        elif user_message_lower.startswith("send "):
+            # Parse "send robot_name to area_name"
+            parts = user_message_lower.split()
+            if len(parts) >= 4 and parts[2] == "to":
+                robot = parts[1]
+                area = parts[3]
+                result = self._send_robot_to_area(robot, area.upper())
+                response = f"[MILP] Dispatch result: {json.dumps(result)}"
+            else:
+                response = "[MILP] Usage: send [robot_name] to [area_name]"
+
+        elif user_message_lower.startswith("open "):
+            door_name = user_message_lower.replace("open ", "").strip()
+            result = self._open_doors_along_path([door_name])
+            response = f"[MILP] Door control result: {json.dumps(result)}"
+
+        elif user_message_lower.startswith("close "):
+            door_name = user_message_lower.replace("close ", "").strip()
+            result = self._close_doors([door_name])
+            response = f"[MILP] Door control result: {json.dumps(result)}"
+
+        elif "lockdown" in user_message_lower:
+            # Parse area to lock down
+            for area_name in self.milp.areas.keys():
+                if area_name.lower() in user_message_lower:
+                    system_state = self._get_system_state_dict()
+                    doors_to_close = self.milp.solve_area_lockdown(area_name, system_state)
+                    if doors_to_close:
+                        result = self._close_doors(doors_to_close)
+                        response = f"[MILP] Lockdown of {area_name}: closed doors {doors_to_close}\n{json.dumps(result)}"
+                    else:
+                        response = f"[MILP] Cannot lock down {area_name}: area has open passages or no controllable doors"
+                    break
+            else:
+                response = "[MILP] Specify which area to lock down (e.g., 'lockdown A')"
+
+        else:
+            response = (
+                f"[MILP] Command not recognized. Type 'help' for available commands.\n"
+                f"Received: {user_message}"
+            )
+
+        logging.info(f"[MILP] Chat response: {response[:200]}...")
+        return response
+
+    def retrieve_system_state(self):
+        """Service-like method to get system state (for compatibility)."""
+        return json.dumps(self._get_system_state_dict())
+
+    def reset_sensors_activation(self):
+        """Deactivate all sensors."""
+        self.resetSensorsActivationClient()
+        return "All sensors deactivated"
+
+    def send_robots_to_area(self, robots_sequence):
+        """
+        Deploy a sequence of robots to specified areas.
+        Uses MILP for door path planning and deterministic dispatch.
+        """
+        with open(f"{script_dir}/../config/{file_config}", "r") as f:
+            info = json.load(f)
+
+        robots_dict = info["ros_publishers"]["robots"]
+        robots_list = robots_dict.keys()
+        areas_dict = info["areas"]
+        areas_list = areas_dict.keys()
+
+        # Get current system state for robot positions
+        system_state = self._get_system_state_dict()
+
+        # Use MILP to plan door openings
+        door_plan = self.milp.solve_door_control(robots_sequence, system_state)
+
+        robot_deployment_correctness = {}
+
+        for robot_to_deploy in robots_sequence:
+            robot = robot_to_deploy.get("robot_to_send")
+            area = robot_to_deploy.get("area_to_reach")
+
+            if robot in robots_list:
+                if area in areas_list:
+                    # Open doors along the path first
+                    door_key = f"{robot}_door_opening"
+                    if door_key in door_plan:
+                        doors = door_plan[door_key].get("doors_to_open", [])
+                        if doors:
+                            door_result = self._open_doors_along_path(doors)
+                            robot_deployment_correctness[door_key] = door_result
+
+                    # Send the robot
+                    result = self._send_robot_to_area(robot, area)
+                    robot_deployment_correctness[robot] = result
+                else:
+                    robot_deployment_correctness[robot] = {
+                        "deployment_success": False,
+                        "additional_info": "Wrong area letter considered"
+                    }
+            else:
+                robot_deployment_correctness[robot] = {
+                    "deployment_success": False,
+                    "additional_info": "Wrong robot name considered"
+                }
+
+        return f"Summary of robots deployments correctness: {json.dumps(robot_deployment_correctness)}"
+
+    def display_cameras(self, cameras_names_list):
+        """Open camera visualization windows."""
+        with open(f"{script_dir}/../config/{file_config}", "r") as f:
+            info = json.load(f)
+
+        sensors_dict = info["ros_subscribers"]["sensors"]
+        cameras_list = sensors_dict.keys()
+
+        camera_names_correctness = {}
+        topics_list = []
+
+        for camera_name in cameras_names_list:
+            camera_name_lower = camera_name.lower()
+
+            if camera_name_lower in cameras_list:
+                topics_list.append(sensors_dict[camera_name_lower]["ros_topic"])
+                camera_names_correctness[camera_name_lower] = {
+                    "correctness": True,
+                    "reason": ""
+                }
+            else:
+                camera_names_correctness[camera_name_lower] = {
+                    "correctness": False,
+                    "reason": "wrong name"
+                }
+
+        subprocess.Popen(["python3", f"{script_dir}/display_camera.py"] + topics_list)
+
+        return f"Summary of cameras names correctness: {json.dumps(camera_names_correctness)}"
+
+    def control_actuator(self, actuators_sequence):
+        """Control door actuators via ROS service calls."""
+        master = rosgraph.Master('/rospy')
+        services_info = master.getSystemState()[2]
+        ros_service_names_list = [service_info[0] for service_info in services_info]
+
+        responses_list = []
+
+        for actuator in actuators_sequence:
+            ros_service_name = actuator.get("ros_service_name")
+            command = actuator.get("command")
+
+            if ros_service_name in ros_service_names_list:
+                try:
+                    rospy.wait_for_service(ros_service_name, timeout=5)
+                except rospy.ROSException as e:
+                    response = {
+                        "ros_service_name": ros_service_name,
+                        "success": "false",
+                        "additional_info": str(e)
+                    }
+                    responses_list.append(response)
+                    continue
+
+                try:
+                    service_client = rospy.ServiceProxy(ros_service_name, doorStringCommand)
+                    req = doorStringCommandRequest()
+                    req.command = command
+                    resp = service_client(req)
+                    response = {
+                        "ros_service_name": ros_service_name,
+                        "success": "true",
+                        "additional_info": ""
+                    }
+                    responses_list.append(response)
+                except rospy.ServiceException as e:
+                    response = {
+                        "ros_service_name": ros_service_name,
+                        "success": "false",
+                        "additional_info": str(e)
+                    }
+                    responses_list.append(response)
+            else:
+                response = {
+                    "ros_service_name": ros_service_name,
+                    "success": "false",
+                    "additional_info": f"Wrong ros service name considered. Check again in the {file_config} file"
+                }
+                responses_list.append(response)
+
+        return str(responses_list)
+
+
+# Initialize the MILP node
+milpNode = MILPNode()
+
+app = Flask(__name__)
+app.secret_key = "supersegreta"
+
+socketio = SocketIO(app)
+
+DEFAULT_MESSAGE = milpNode.task_instructions
+DEFAULT_IMAGE = f"static/uploads/{file_building_plan}"
+
+
+@app.route("/")
+def index():
+    return render_template("index.html", default_message=DEFAULT_MESSAGE, default_image=DEFAULT_IMAGE)
+
+
+@app.route("/chat", methods=["POST"])
+def chat():
+    data = request.json or {}
+    user_message = (data.get("message") or "").strip()
+    if not user_message:
+        return jsonify({"error": "Messaggio vuoto"}), 400
+
+    print(f"User message: {user_message}")
+
+    try:
+        assistant_reply = milpNode.chat(user_message)
+        if not assistant_reply:
+            return jsonify({"error": "Nessuna risposta dal controller MILP (controlla i log)."}), 500
+        print(f"MILP response: {assistant_reply}")
+        return jsonify({"reply": assistant_reply})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/upload", methods=["POST"])
+def upload_image():
+    if "image" not in request.files:
+        return jsonify({"error": "Nessun file caricato"}), 400
+    file = request.files["image"]
+    if file.filename == "":
+        return jsonify({"error": "Nome file non valido"}), 400
+    filename = secure_filename(file.filename)
+    file_path = os.path.join(script_dir, "static", "uploads", filename)
+    file.save(file_path)
+    return jsonify({"image_url": f"{script_dir}/static/uploads/{filename}"})
+
+
+@app.route("/reset", methods=["POST"])
+def reset_chat():
+    session.pop("messages", None)
+    return jsonify({"message": "Chat resettata!"})
+
+
+if __name__ == "__main__":
+    app.run(debug=False)
