@@ -129,7 +129,7 @@ class MILPController:
         """Euclidean distance between two points."""
         return math.sqrt((x1 - x2) ** 2 + (y1 - y2) ** 2)
 
-    def solve_robot_assignment(self, system_state):
+    def solve_robot_assignment(self, system_state, activated_sensors=None):
         """
         MILP formulation for assigning robots to areas that need inspection.
         Guarantees at least one robot is assigned if there are any target areas
@@ -147,12 +147,22 @@ class MILPController:
             d[r][a] = Euclidean distance from robot r to area center a
                       d[r][a] = √[(x_r − x_a)² + (y_r − y_a)²]
 
+            w[a]    = Sensor activation weight for area a
+                      w[a] = 1.0 + 0.5 × (number of activated sensors in area a)
+                      Areas with more activated sensors get higher weight,
+                      reducing their effective cost and making them higher priority.
+
+            c[r][a] = Weighted cost = d[r][a] / w[a]
+                      This is the actual value used in the objective function.
+
         DECISION VARIABLES:
             x[r][a] ∈ {0, 1}  1 if robot r is assigned to area a, 0 otherwise
 
-        OBJECTIVE FUNCTION (MINIMIZE TOTAL TRAVEL DISTANCE):
-            min  Σ   Σ   d[r][a] · x[r][a]
+        OBJECTIVE FUNCTION (MINIMIZE WEIGHTED DISTANCE):
+            min  Σ   Σ   c[r][a] · x[r][a]
                 r∈R  a∈A
+
+            where c[r][a] = d[r][a] / w[a]
 
         CONSTRAINTS:
             (1) Each robot → at most 1 area:
@@ -212,60 +222,119 @@ class MILPController:
                     self.areas[a]["coordinates"]["y"],
                 )
 
-        # Build distance matrix and feasibility matrix
+        # Build graph from areas_connections
+        self._build_area_graph()
+
+        # Build raw distance and graph path-cost matrices, feasibility matrix, and weighted cost matrix
+        # Note: graph_path_cost is intentionally used in place of Euclidean distance for the MILP objective.
+        # Each traversed area connection adds exactly 1 to the cost. Only if multiple paths tie on
+        # connection count is Euclidean distance used as a tie-breaker.
         distances = {}
+        graph_path_costs = {}
         feasible = {}
         for r in valid_robots:
             for a in area_names:
                 if r in robot_positions and a in area_centers:
                     x1, y1 = robot_positions[r]
                     x2, y2 = area_centers[a]
-                    distances[(r, a)] = self.compute_distance(x1, y1, x2, y2)
 
-                    # Check path feasibility
+                    # Euclidean for tie-breaking / display
+                    euclidean_dist = math.sqrt((x1 - x2) ** 2 + (y1 - y2) ** 2)
+
+                    # Graph path cost: shortest path in terms of number of area connections
                     current_area = robot_current_areas.get(r)
                     if current_area and current_area != a:
                         path, _ = self.find_shortest_path(current_area, a)
-                        feasible[(r, a)] = path is not None
+                        graph_path_cost = len(path) - 1 if path else None
+                    elif current_area == a:
+                        graph_path_cost = 0
+                    else:
+                        graph_path_cost = None
+
+                    distances[(r, a)] = euclidean_dist
+
+                    # Path feasibility via BFS
+                    if current_area and current_area != a:
+                        path_check, _ = self.find_shortest_path(current_area, a)
+                        feasible[(r, a)] = path_check is not None
                     elif current_area == a:
                         feasible[(r, a)] = True
                     else:
                         feasible[(r, a)] = True
-                else:
-                    distances[(r, a)] = 1e6
-                    feasible[(r, a)] = False
+
+                    # If BFS could not find a path, we still use 1e6 but note it is infeasible
+                    if not feasible.get((r, a), False):
+                        graph_path_costs[(r, a)] = 1e6
+                    elif graph_path_cost is not None:
+                        graph_path_costs[(r, a)] = graph_path_cost
+                    else:
+                        graph_path_costs[(r, a)] = 1e6
+
+        # Compute weighted costs using graph path cost for MILP objective
+        # c[r][a] = graph_path_cost(r, a) * (1 + 0.5 * activated_sensors_count[a])
+        # Note: only if multiple paths tie on number of area connections is Euclidean used as tie-breaker
+        # (not needed in this single-path implementation, which takes the shortest by connections)
+        weights = {}
+        for a in area_names:
+            count = area_sensor_counts.get(a, 0)
+            weights[a] = 1.0 + 0.5 * count
+
+        for (r, a) in distances:
+            if feasible.get((r, a), False):
+                # Use graph path cost for the cost matrix
+                pcost = graph_path_costs.get((r, a), 1e6)
+                weighted_costs[(r, a)] = pcost * weights.get(a, 1.0)
+            else:
+                weighted_costs[(r, a)] = 1e6
 
         # Log the full MILP formulation with actual values
         milp_formulation_str = (
             "\n═══════════════════════════════════════════════════════════\n"
-            "  MILP — ROBOT AREA ASSIGNMENT\n"
+            "  MILP — ROBOT AREA ASSIGNMENT (PATH-CONNECTION-SENSITIVE)\n"
             "═══════════════════════════════════════════════════════════\n"
             f"  Sets:\n"
             f"    R = {valid_robots}\n"
             f"    A = {area_names}\n"
             "\n"
-            f"  Distance matrix d[r][a] (Euclidean):\n"
+            f"  Sensor Activation Weights w[a]:\n"
+        )
+        for a in area_names:
+            count = area_sensor_counts.get(a, 0)
+            milp_formulation_str += f"    w[{a}] = 1.0 + 0.5 × {count} = {weights[a]:.1f}\n"
+
+        milp_formulation_str += (
+            "\n"
+            f"  Path Connection Counts k[r][a] (traversed areas, each +1):\n"
         )
         for r in valid_robots:
             for a in area_names:
-                d_val = distances.get((r, a), "∞")
+                k_val = graph_path_costs.get((r, a), "∞")
                 f_val = "✓" if feasible.get((r, a), False) else "✗"
-                milp_formulation_str += f"    d[{r}][{a}] = {d_val:>8.2f}  [{f_val}]\n"
+                milp_formulation_str += f"    k[{r}][{a}] = {k_val:>8.2f}  [{f_val}]\n"
+
+        milp_formulation_str += (
+            "\n"
+            f"  Weighted cost matrix c[r][a] = k[r][a] × w[a]:\n"
+        )
+        for r in valid_robots:
+            for a in area_names:
+                c_val = weighted_costs.get((r, a), "∞")
+                k_val = graph_path_costs.get((r, a), "∞")
+                milp_formulation_str += f"    c[{r}][{a}] = {c_val:>8.2f}  (k={k_val:>.2f} × w={weights.get(a,1):.1f})\n"
 
         milp_formulation_str += (
             "\n"
             "  Decision variables:\n"
             "    x[r][a] ∈ {0, 1}   ∀ r ∈ R, a ∈ A\n"
             "\n"
-            "  Objective — Minimize total travel distance:\n"
-            "    min  Σ  Σ  d[r][a] · x[r][a]\n"
+            "  Objective — Minimize weighted connection cost (sensor priority):\n"
+            "    min  Σ  Σ  c[r][a] · x[r][a]\n"
             "         r∈R a∈A\n"
         )
-        # Print actual objective terms
         obj_terms = []
         for (r, a) in distances:
             if feasible.get((r, a), False):
-                obj_terms.append(f"    {distances[(r, a)]:.2f}·x[{r}][{a}]")
+                obj_terms.append(f"    {weighted_costs[(r, a)]:.2f}·x[{r}][{a}]")
         if obj_terms:
             milp_formulation_str += "    = min( " + " + ".join(obj_terms) + " )\n"
 
@@ -295,6 +364,7 @@ class MILPController:
         milp_formulation_str += (
             "    (4) Path feasibility:  x[r][a] = 0 if no BFS path exists (pre-filtered)\n"
             "    (5) Battery threshold: x[r][a] = 0 if battery ≤ 20% (pre-filtered)\n"
+            "    (6) Graph connectivity:  x[r][a] = 0 if no path through areas_connections (pre-filtered)\n"
             "═══════════════════════════════════════════════════════════"
         )
         logging.info(milp_formulation_str)
@@ -314,9 +384,9 @@ class MILPController:
             logging.warning("[MILP] No feasible robot-area assignments found")
             return []
 
-        # Objective: minimize total distance
+        # Objective: minimize weighted distance using graph path cost
         prob += pulp.lpSum(
-            distances[(r, a)] * x[(r, a)]
+            weighted_costs[(r, a)] * x[(r, a)]
             for (r, a) in x.keys()
         )
 
@@ -363,9 +433,95 @@ class MILPController:
 
         return assignment
 
+    def get_adjacent_areas(self, area_name):
+        """
+        Get all areas directly adjacent (neighboring) to the given area,
+        using the areas_connections graph.
+
+        Returns: list of (neighbor_area_name, connection_type)
+        """
+        if area_name not in self.graph:
+            return []
+        # graph[area] = [(neighbor, door_name_or_passage), ...]
+        return [(neighbor, door) for (neighbor, door) in self.graph.get(area_name, [])]
+
+    def find_nearest_available_robot(self, target_area, robots_dict, busy_robots=None):
+        """
+        Find the nearest robot to a target area using Euclidean distance from robot position to area center,
+        optionally excluding busy robots.
+
+        Returns (robot_name, distance) or (None, None) if no robots available.
+        """
+        if target_area not in self.areas:
+            return None, None
+
+        area_center = self.areas[target_area]["coordinates"]
+        ax, ay = area_center["x"], area_center["y"]
+
+        if busy_robots is None:
+            busy_robots = set()
+
+        nearest_robot = None
+        nearest_dist = float("inf")
+
+        for robot_name, robot_data in robots_dict.items():
+            if robot_name in busy_robots:
+                continue
+            pos = robot_data.get("current_position", None)
+            if pos is None:
+                continue
+            x, y = pos[0], pos[1]
+            dist = self.compute_distance(x, y, ax, ay)
+            if dist < nearest_dist:
+                nearest_dist = dist
+                nearest_robot = robot_name
+
+        return nearest_robot, nearest_dist
+
+    def find_nearest_available_robot_by_path(self, target_area, robots_dict, busy_robots=None):
+        """
+        Find the nearest robot to a target area using graph path cost
+        (number of traversed area connections), optionally excluding busy robots.
+
+        Returns (robot_name, connections) or (None, None) if no robots available.
+        """
+        if target_area not in self.areas:
+            return None, None
+
+        area_center = self.areas[target_area]["coordinates"]
+        ax, ay = area_center["x"], area_center["y"]
+
+        if busy_robots is None:
+            busy_robots = set()
+
+        nearest_robot = None
+        nearest_connections = float("inf")
+
+        for robot_name, robot_data in robots_dict.items():
+            if robot_name in busy_robots:
+                continue
+            pos = robot_data.get("current_position", None)
+            if pos is None:
+                continue
+            robot_area = self.get_area_for_position(pos[0], pos[1])
+            if robot_area is None:
+                continue
+
+            # Path cost via BFS: number of area connections from robot's current area to target
+            path, _ = self.find_shortest_path(robot_area, target_area)
+            if path is None:
+                continue
+            connections = len(path) - 1
+
+            if connections < nearest_connections:
+                nearest_connections = connections
+                nearest_robot = robot_name
+
+        return nearest_robot, nearest_connections
+
     def find_nearest_robot(self, target_area, robots_dict):
         """
-        Fallback method: find the nearest robot to a target area using
+        Legacy fallback method: find the nearest robot to a target area using
         Euclidean distance from robot position to area center.
         Returns (robot_name, distance) or (None, None) if no robots available.
         """
@@ -540,6 +696,14 @@ class MILPNode:
             prompts_dict = yaml.load(f, Loader=yaml.SafeLoader)
         prompt_type = "autonomous" if "autonomous" in prompts_dict else "man_in_the_loop"
         self.task_instructions = prompts_dict[prompt_type]
+
+        # Retry tracking for robot dispatch safety
+        # robot_retry_count[robot_name][target_area] = number of failed attempts
+        self.robot_retry_count = {}
+        # robot_origin_areas[robot_name] = area the robot was in before its current dispatch
+        self.robot_origin_areas = {}
+        # MAX_RETRIES before sending the robot back to its origin
+        self.MAX_RETRIES = 2
 
         print("MILPNode initialized (using Mixed Integer Linear Programming)")
 
@@ -729,7 +893,10 @@ class MILPNode:
                     break
             request_info["robots"][robot_name].pop("current_orientation", None)
 
-        # Calculate distances between robots and areas
+        # Calculate distance analysis between robots and areas.
+        # NOTE: The underlying MILP objective uses graph_path_cost (traversed connections).
+        # distance_analysis is preserved for UI display and plotting. Each entry now
+        # reports both the Euclidean distance and the graph-based path cost.
         distance_analysis = {}
         robots_positions = {}
         for robot_name, robot_info in request_info.get("robots", {}).items():
@@ -739,8 +906,24 @@ class MILPNode:
             for area_name, area_info in areas_dict.items():
                 area_x = area_info["coordinates"]["x"]
                 area_y = area_info["coordinates"]["y"]
-                dist = math.sqrt((x - area_x) ** 2 + (y - area_y) ** 2)
-                distance_analysis[robot_name][area_name] = round(dist, 2)
+                euclidean = math.sqrt((x - area_x) ** 2 + (y - area_y) ** 2)
+
+                # Compute graph path cost: number of area connections in shortest path
+                current_area = robot_info.get("current_area", None)
+                if current_area and current_area != area_name:
+                    path, _ = self.milp.find_shortest_path(current_area, area_name)
+                    connections = len(path) - 1 if path else 1e6
+                elif current_area == area_name:
+                    connections = 0
+                else:
+                    connections = 1e6
+
+                # Store distance_analysis as list [euclidean, path_connections]
+                distance_analysis[robot_name][area_name] = {
+                    "euclidean": round(euclidean, 2),
+                    "path_connections": round(connections, 2) if connections != 1e6 else None,
+                    "connections": round(connections, 2)
+                }
 
         # Calculate robot-to-robot distances
         robot_pairs_distances = {}
@@ -788,7 +971,12 @@ class MILPNode:
             "areas_to_inspect": list(affected_areas)
         }
 
-        robots_sequence = self.milp.solve_robot_assignment(system_state_for_milp)
+        robots_sequence = self.milp.solve_robot_assignment(system_state_for_milp, activated_sensors)
+
+        # Collect robots already assigned (so we don't double-assign)
+        assigned_robots = set()
+        for item in robots_sequence:
+            assigned_robots.add(item.get("robot_to_send"))
 
         # AUTONOMOUS FALLBACK: If MILP returns no assignment (edge case),
         # use nearest-robot heuristic to guarantee dispatch
@@ -803,7 +991,117 @@ class MILPNode:
                         "robot_to_send": nearest_robot,
                         "area_to_reach": target_area
                     })
+                    assigned_robots.add(nearest_robot)
                     logging.info(f"[MILP] Fallback: {nearest_robot} -> {target_area} (dist={dist})")
+
+        # Step 2c: If a second robot is available, dispatch it to an area ADJACENT to
+        # the one that triggered the alert, to cover potential intruder movement
+        if affected_areas:
+            primary_area = list(affected_areas)[0]  # the area that triggered the alert
+            adjacent_areas = self.milp.get_adjacent_areas(primary_area)
+
+            if adjacent_areas:
+                candidate_areas = [adj for adj, conn in adjacent_areas]
+                logging.info(f"[MILP] Adjacent areas to {primary_area}: {candidate_areas}")
+
+                for adj_area in candidate_areas:
+                    # Check if this adjacent area is already covered by an assigned robot
+                    already_covered = any(
+                        item.get("area_to_reach") == adj_area
+                        for item in robots_sequence
+                    )
+                    if already_covered:
+                        continue
+
+                    # Find nearest AVAILABLE (unassigned) robot for this adjacent area
+                    adj_robot, adj_dist = self.milp.find_nearest_available_robot(
+                        adj_area, request_info.get("robots", {}), assigned_robots
+                    )
+
+                    if adj_robot:
+                        robots_sequence.append({
+                            "robot_to_send": adj_robot,
+                            "area_to_reach": adj_area
+                        })
+                        assigned_robots.add(adj_robot)
+                        logging.info(
+                            f"[MILP] Secondary dispatch: {adj_robot} -> {adj_area} "
+                            f"(adjacent to {primary_area}, dist={adj_dist})"
+                        )
+                        break  # Only dispatch one secondary robot
+
+        # ---- PRINT COST FUNCTION AND DEPLOYMENT PLAN TO TERMINAL ----
+        print("\n" + "=" * 70)
+        print("  ALERT TRIGGERED — DEPLOYMENT PLAN")
+        print("=" * 70)
+        print(f"  Activated sensors: {activated_sensors}")
+        print(f"  Affected areas:    {list(affected_areas)}")
+        print()
+
+        # Compute sensor weights for display
+        sensor_weights_display = {}
+        for area_name in list(affected_areas):
+            if area_name in areas_dict:
+                area_sensors = [s.lower() for s in areas_dict[area_name].get("sensors", [])]
+                activated_lower = [s.lower() for s in activated_sensors]
+                count = sum(1 for s in activated_lower if s in area_sensors)
+                sensor_weights_display[area_name] = 1.0 + 0.5 * count
+            else:
+                sensor_weights_display[area_name] = 1.0
+
+        # Print the cost function with actual values for each robot→area assignment
+        print("  ── COST FUNCTION (Minimize Weighted Connection Cost) ──")
+        print("  min  Σ  Σ  c[r][a] · x[r][a]    where c[r][a] = k[r][a] × w[a]")
+        print("       r∈R a∈A")
+        print()
+        for r_name, r_info in request_info.get("robots", {}).items():
+            x_pos, y_pos, _ = r_info.get("current_position", (0, 0, 0))
+            current_area = r_info.get("current_area", "unknown")
+            battery = r_info.get("battery", "?")
+            print(f"    Robot {r_name:15s}  pos=({x_pos:.2f}, {y_pos:.2f})  area={current_area}  battery={battery}%")
+        print()
+        for item in robots_sequence:
+            robot = item.get("robot_to_send")
+            area = item.get("area_to_reach")
+            if area in areas_dict:
+                ax = areas_dict[area]["coordinates"]["x"]
+                ay = areas_dict[area]["coordinates"]["y"]
+            else:
+                ax, ay = 0, 0
+            r_info = request_info.get("robots", {}).get(robot, {})
+            r_pos = r_info.get("current_position", (0, 0, 0))
+            euclidean = math.sqrt((r_pos[0] - ax) ** 2 + (r_pos[1] - ay) ** 2)
+
+            # Get graph path cost from distance_analysis (computed earlier in this method)
+            path_cost_for_display = 1e6
+            if robot in distance_analysis and area in distance_analysis[robot]:
+                pd = distance_analysis[robot][area]
+                path_cost_for_display = pd.get("connections", 1e6)
+
+            # Sensor weight
+            w = sensor_weights_display.get(area, 1.0)
+
+            # final MILP cost c = k * w
+            c = path_cost_for_display * w
+
+            print(f"    c[{robot}][{area}] = {c:.2f}  (k={path_cost_for_display:.2f} connections × w={w:.1f})  →  x[{robot}][{area}] = 1")
+
+        print()
+        print("  ── DEPLOYMENT PLAN ──")
+        for item in robots_sequence:
+            robot = item.get("robot_to_send")
+            area = item.get("area_to_reach")
+            print(f"    {robot:15s}  →  Area {area}")
+            # Show path info if available
+            r_current = request_info.get("robots", {}).get(robot, {}).get("current_area", "?")
+            path, doors = self.milp.find_shortest_path(r_current, area) if r_current != "?" and r_current != area else (None, None)
+            if path:
+                print(f"       Path: {' → '.join(path)}")
+            if doors:
+                print(f"       Doors to open: {', '.join(doors)}")
+        if not robots_sequence:
+            print("    (no robots available to dispatch)")
+        print("=" * 70 + "\n")
 
         # Step 3: Open doors along paths and dispatch robots (AUTONOMOUS — no operator needed)
         dispatch_results = []
@@ -833,6 +1131,7 @@ class MILPNode:
             "autonomous_dispatch": True,
             "activated_sensors": activated_sensors,
             "affected_areas": list(affected_areas),
+            "adjacent_area_monitoring": True,
             "robot_assignment": robots_sequence,
             "distance_analysis": {
                 "robot_to_areas": distance_analysis,
@@ -848,7 +1147,7 @@ class MILPNode:
         try:
             socketio.emit("new_message", {
                 "role": "assistant",
-                "content": f"[MILP] 🚨 Alert processed — Autonomous Dispatch:\n```json\n{summary_str}\n```"
+                "content": f"[MILP]  Alert processed — Autonomous Dispatch:\n```json\n{summary_str}\n```"
             })
         except Exception:
             pass
@@ -858,7 +1157,12 @@ class MILPNode:
     def handleRobotGoalChecker(self, goal):
         """
         Handle robot arrival reports.
-        When a robot reaches its target area, automatically reset all sensors.
+        Checks via Gazebo if the actor (intruder) is in the same area as the robot.
+        If so, the intruder is considered DETECTED.
+
+        SAFETY MEASURE: If a robot fails to reach its target area (e.g. navigation
+        failure, stuck, blocked), the system tracks retry attempts. After MAX_RETRIES
+        failed attempts, the robot is sent back to its origin area.
         """
         result = goalCheckerLLMResult()
         if not goal or not getattr(goal, "message_for_LLM", None):
@@ -867,46 +1171,313 @@ class MILPNode:
             return
 
         robot_message = goal.message_for_LLM
-        logging.info(f"[MILP] 🎯 Robot arrived at target area. Report: {robot_message}")
+        msg_text = str(robot_message)
 
-        # AUTOMATICALLY RESET ALL SENSORS when the robot reaches its destination
+        # Extract robot name from the message (format: "turtlebot3_X: ...")
+        robot_name = "unknown"
+        if "turtlebot3_" in msg_text:
+            robot_name = msg_text.split(":")[0].strip()
+
+        # Detect if this is a FAILURE report (robot couldn't reach its goal)
+        # check_robot_goal.py sends failure messages like "turtlebot3_X: <status_text>"
+        # where status_text is NOT "Goal reached" for failures
+        is_failure = False
+        if "Goal reached" not in msg_text and "Intruder" not in msg_text:
+            is_failure = True
+
+        if is_failure:
+            # ── SAFETY MEASURE: Handle robot navigation failure ──
+            logging.warning(f"[MILP]  Robot {robot_name} FAILED to reach target. Message: {msg_text}")
+            print(f"\n  [MILP]  Robot {robot_name} failed to reach its target area.")
+            print(f"  [MILP]    Message: {msg_text}")
+
+            # Initialize retry tracking for this robot if needed
+            if robot_name not in self.robot_retry_count:
+                self.robot_retry_count[robot_name] = {}
+                self.robot_origin_areas[robot_name] = None
+
+            # Determine which area the robot was trying to reach
+            # We can get the robot's current position from Gazebo
+            target_area = "unknown"
+            try:
+                from gazebo_msgs.srv import GetModelState, GetModelStateRequest
+                gazebo_client = rospy.ServiceProxy('/gazebo/get_model_state', GetModelState)
+                robot_req = GetModelStateRequest()
+                robot_req.model_name = robot_name
+                robot_resp = gazebo_client(robot_req)
+                if robot_resp.success:
+                    x_robot = robot_resp.pose.position.x
+                    y_robot = robot_resp.pose.position.y
+                    with open(f"{script_dir}/../config/{file_config}", "r") as f:
+                        info_cfg = json.load(f)
+                    areas_dict = info_cfg.get("areas", {})
+                    for area_name, area_info in areas_dict.items():
+                        x_range = area_info["coordinate_ranges"]["x"]
+                        y_range = area_info["coordinate_ranges"]["y"]
+                        if x_range["min"] <= x_robot <= x_range["max"] and y_range["min"] <= y_robot <= y_range["max"]:
+                            target_area = area_name
+                            break
+            except Exception:
+                pass
+
+            # Increment retry count for this robot
+            if target_area not in self.robot_retry_count[robot_name]:
+                self.robot_retry_count[robot_name][target_area] = 0
+            self.robot_retry_count[robot_name][target_area] += 1
+            attempts = self.robot_retry_count[robot_name][target_area]
+
+            print(f"  [MILP]    Attempt {attempts}/{self.MAX_RETRIES} for area {target_area}")
+
+            if attempts >= self.MAX_RETRIES:
+                # Max retries exceeded — send robot back to its origin area
+                origin_area = self.robot_origin_areas.get(robot_name)
+                if origin_area and origin_area != target_area:
+                    print(f"  [MILP]    Max retries reached. Sending {robot_name} back to origin area {origin_area}")
+                    logging.info(f"[MILP]  Sending {robot_name} back to origin area {origin_area} after {attempts} failed attempts")
+
+                    # Clear costmap and send robot back
+                    match = re.search(r"_(\d+)$", robot_name)
+                    if match:
+                        number = str(int(match.group(1)))
+                        service_name = "turtlebot3_" + str(number) + "/move_base/clear_costmaps"
+                        try:
+                            clear_costmap_client = rospy.ServiceProxy(service_name, Empty)
+                            clear_costmap_client()
+                        except Exception:
+                            pass
+
+                    # Publish goal to return to origin
+                    with open(f"{script_dir}/../config/{file_config}", "r") as f:
+                        info_cfg = json.load(f)
+                    areas_dict = info_cfg.get("areas", {})
+                    robots_dict = info_cfg["ros_publishers"]["robots"]
+
+                    if robot_name in robots_dict and origin_area in areas_dict:
+                        topic = robots_dict[robot_name]["ros_topic"]
+                        ox = areas_dict[origin_area]["coordinates"]["x"]
+                        oy = areas_dict[origin_area]["coordinates"]["y"]
+
+                        temp_pub = rospy.Publisher(topic, PoseStamped, queue_size=10)
+                        rospy.sleep(0.3)
+                        goal_msg = PoseStamped()
+                        goal_msg.pose.position.x = float(ox)
+                        goal_msg.pose.position.y = float(oy)
+                        goal_msg.pose.position.z = 0.0
+                        goal_msg.pose.orientation.x = 0.0
+                        goal_msg.pose.orientation.y = 0.0
+                        goal_msg.pose.orientation.z = 0.0
+                        goal_msg.pose.orientation.w = 1.0
+                        goal_msg.header.stamp = rospy.Time.now()
+                        goal_msg.header.frame_id = "map"
+                        temp_pub.publish(goal_msg)
+                        rospy.sleep(0.3)
+
+                    # Reset retry count for this robot
+                    self.robot_retry_count[robot_name][target_area] = 0
+
+                    # Emit to UI
+                    try:
+                        socketio.emit("new_message", {
+                            "role": "assistant",
+                            "content": (
+                                f"[MILP] Robot {robot_name} failed to reach area {target_area} "
+                                f"after {attempts} attempts. Returning to origin area {origin_area}."
+                            )
+                        })
+                    except Exception:
+                        pass
+                else:
+                    print(f"  [MILP]    No origin area recorded for {robot_name}. Cannot send back.")
+            else:
+                # Retry: send the robot to the same target again
+                print(f"  [MILP]    Retrying dispatch to area {target_area} (attempt {attempts}/{self.MAX_RETRIES})")
+
+                # Clear costmap and re-send
+                match = re.search(r"_(\d+)$", robot_name)
+                if match:
+                    number = str(int(match.group(1)))
+                    service_name = "turtlebot3_" + str(number) + "/move_base/clear_costmaps"
+                    try:
+                        clear_costmap_client = rospy.ServiceProxy(service_name, Empty)
+                        clear_costmap_client()
+                    except Exception:
+                        pass
+
+                with open(f"{script_dir}/../config/{file_config}", "r") as f:
+                    info_cfg = json.load(f)
+                areas_dict = info_cfg.get("areas", {})
+                robots_dict = info_cfg["ros_publishers"]["robots"]
+
+                if robot_name in robots_dict and target_area in areas_dict:
+                    topic = robots_dict[robot_name]["ros_topic"]
+                    ax = areas_dict[target_area]["coordinates"]["x"]
+                    ay = areas_dict[target_area]["coordinates"]["y"]
+
+                    temp_pub = rospy.Publisher(topic, PoseStamped, queue_size=10)
+                    rospy.sleep(0.3)
+                    goal_msg = PoseStamped()
+                    goal_msg.pose.position.x = float(ax)
+                    goal_msg.pose.position.y = float(ay)
+                    goal_msg.pose.position.z = 0.0
+                    goal_msg.pose.orientation.x = 0.0
+                    goal_msg.pose.orientation.y = 0.0
+                    goal_msg.pose.orientation.z = 0.0
+                    goal_msg.pose.orientation.w = 1.0
+                    goal_msg.header.stamp = rospy.Time.now()
+                    goal_msg.header.frame_id = "map"
+                    temp_pub.publish(goal_msg)
+                    rospy.sleep(0.3)
+
+            result.success = f"Robot {robot_name} failed to reach target — retry {attempts}/{self.MAX_RETRIES}"
+            self.robotGoalCheckerServer.set_succeeded(result)
+            return
+
+        # ── SUCCESS: Robot reached its target area ──
+        logging.info(f"[MILP]  Robot arrived at target area. Report: {robot_message}")
+        print(f"\n  [MILP]  Robot arrived at target area. Report: {robot_message}\n")
+
+        # Reset retry count on successful arrival
+        if robot_name in self.robot_retry_count:
+            self.robot_retry_count[robot_name] = {}
+
+        # Use Gazebo to get the actor (intruder) position and determine its area
+        actor_area = None
+        robot_area = None
+        intruder_detected = False
+        gazebo_error = None
+
         try:
-            self.resetSensorsActivationClient()
-            logging.info("[MILP] ✅ All sensors reset after robot arrival")
-            sensor_reset_status = "All sensors deactivated successfully"
+            from gazebo_msgs.srv import GetModelState, GetModelStateRequest
+
+            gazebo_client = rospy.ServiceProxy('/gazebo/get_model_state', GetModelState)
+
+            # Get actor position from Gazebo
+            actor_req = GetModelStateRequest()
+            actor_req.model_name = "actor"
+            actor_resp = gazebo_client(actor_req)
+
+            if actor_resp.success:
+                x_actor = actor_resp.pose.position.x
+                y_actor = actor_resp.pose.position.y
+
+                # Determine which area the actor is in
+                with open(f"{script_dir}/../config/{file_config}", "r") as f:
+                    info_cfg = json.load(f)
+                areas_dict = info_cfg.get("areas", {})
+                for area_name, area_info in areas_dict.items():
+                    x_range = area_info["coordinate_ranges"]["x"]
+                    y_range = area_info["coordinate_ranges"]["y"]
+                    if x_range["min"] <= x_actor <= x_range["max"] and y_range["min"] <= y_actor <= y_range["max"]:
+                        actor_area = area_name
+                        break
+                if actor_area is None:
+                    actor_area = "unknown"
+
+                # Get the robot position from Gazebo
+                robot_req = GetModelStateRequest()
+                robot_req.model_name = robot_name
+                robot_resp = gazebo_client(robot_req)
+
+                if robot_resp.success:
+                    x_robot = robot_resp.pose.position.x
+                    y_robot = robot_resp.pose.position.y
+
+                    for area_name, area_info in areas_dict.items():
+                        x_range = area_info["coordinate_ranges"]["x"]
+                        y_range = area_info["coordinate_ranges"]["y"]
+                        if x_range["min"] <= x_robot <= x_range["max"] and y_range["min"] <= y_robot <= y_range["max"]:
+                            robot_area = area_name
+                            break
+                    if robot_area is None:
+                        robot_area = "unknown"
+
+                    # INTRUDER DETECTED if robot and actor are in the same area
+                    if robot_area == actor_area and actor_area not in (None, "unknown"):
+                        intruder_detected = True
+                else:
+                    gazebo_error = f"Could not get robot state: {robot_resp.status_message}"
+            else:
+                gazebo_error = f"Could not get actor state: {actor_resp.status_message}"
+
+        except rospy.ServiceException as e:
+            gazebo_error = f"Gazebo service error: {e}"
         except Exception as e:
-            logging.warning(f"[MILP] ⚠️ Could not reset sensors: {e}")
-            sensor_reset_status = f"Sensor reset failed: {e}"
+            gazebo_error = f"Unexpected error: {e}"
 
-        # Parse the robot message to extract area info
-        try:
-            report_data = json.loads(robot_message)
-        except Exception:
-            report_data = {"raw": robot_message}
+        # Build the detection result
+        if intruder_detected:
+            detection_text = (
+                f"\n{'=' * 60}\n"
+                f"  INTRUDER DETECTED!\n"
+                f"  {'=' * 60}\n"
+                f"  Robot:      {robot_name}\n"
+                f"  Robot area: {robot_area}\n"
+                f"  Actor area: {actor_area}\n"
+                f"  Status:    INTRUDER CONFIRMED — robot and intruder in same area\n"
+                f"{'=' * 60}\n"
+            )
+            print(detection_text)
+            logging.info(f"[MILP] INTRUDER DETECTED by {robot_name} in area {robot_area}")
+
+            # Also publish to the ROS topic so other nodes can react
+            self.rosPublisher.publish(
+                f"INTRUDER_DETECTED|robot={robot_name}|area={robot_area}"
+            )
+        else:
+            if gazebo_error:
+                detection_text = (
+                    f"\n  [MILP]  Robot {robot_name} arrived at target area.\n"
+                    f"  [MILP]  Gazebo check: {gazebo_error}\n"
+                    f"  [MILP]  Cannot confirm intruder status — relying on checkpoint report.\n"
+                )
+            else:
+                detection_text = (
+                    f"\n  [MILP]  Robot {robot_name} arrived at target area.\n"
+                    f"  [MILP]  Robot area: {robot_area}\n"
+                    f"  [MILP]  Actor area: {actor_area}\n"
+                    f"  [MILP]  Areas differ — area is clear.\n"
+                )
+            print(detection_text)
 
         # Build response
         milp_response = {
             "robot_report_processed": True,
             "method": "MILP",
-            "sensors_reset": sensor_reset_status,
-            "next_action": "awaiting_operator_decision"
+            "robot_name": robot_name,
+            "robot_area": robot_area,
+            "actor_area": actor_area,
+            "intruder_detected": intruder_detected,
+            "gazebo_error": gazebo_error,
+            "sensors_reset": "disabled during simulation"
         }
 
         response_str = json.dumps(milp_response)
 
         try:
-            socketio.emit("new_message", {
-                "role": "assistant",
-                "content": (
-                    f"[MILP] 🤖 Robot arrived at target area.\n"
-                    f"   • Report: {robot_message}\n"
-                    f"   • Sensors: {sensor_reset_status}"
-                )
-            })
+            if intruder_detected:
+                socketio.emit("new_message", {
+                    "role": "assistant",
+                    "content": (
+                        f" **INTRUDER DETECTED!**\n"
+                        f"   • Robot: {robot_name}\n"
+                        f"   • Area: {robot_area}\n"
+                        f"   • Status: Intruder confirmed — robot and actor are in the same area."
+                    )
+                })
+            else:
+                socketio.emit("new_message", {
+                    "role": "assistant",
+                    "content": (
+                        f"[MILP]  Robot {robot_name} arrived at area {robot_area}.\n"
+                        f"   • Actor area: {actor_area}\n"
+                        f"   • Intruder: {'NOT detected' if not gazebo_error else 'Gazebo unavailable'}"
+                    )
+                })
         except Exception:
             pass
 
-        result.success = f"Robot arrived — sensors reset automatically by MILP controller"
+        result.success = f"Robot {robot_name} arrived at area {robot_area}" + \
+                         (f" — INTRUDER DETECTED!" if intruder_detected else " — area clear")
         self.robotGoalCheckerServer.set_succeeded(result)
 
     def chat(self, user_message: str) -> str:

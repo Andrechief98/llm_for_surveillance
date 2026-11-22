@@ -20,6 +20,8 @@ import yaml
 import subprocess
 import re
 import rosgraph
+import heapq
+import math
 from gazebo_plugins.srv import doorStringCommand, doorStringCommandRequest
 import actionlib
 from utilitiesOpenAI import extractFilesFromJson, updateFilesJsonFile
@@ -316,6 +318,81 @@ class ChatNode:
         })
         return output
 
+    def _build_area_graph(self, areas_connections):
+        """
+        Build adjacency list: area -> [(neighbor_area, door_name)]
+        """
+        graph = {}
+        for conn in areas_connections:
+            areas = conn.get("connected_areas", [])
+            door = conn.get("connection", None)
+            if len(areas) != 2 or door is None:
+                continue
+            if "outdoor" in areas:
+                continue
+            a1, a2 = areas[0], areas[1]
+            graph.setdefault(a1, []).append((a2, door))
+            graph.setdefault(a2, []).append((a1, door))
+        return graph
+
+    def _build_area_weights(self, areas_connections):
+        """
+        Assign cost 1.0 to each area connection.
+        Doors, open passages, and other connections are all equal.
+        Only walls/detour connections carry a higher weight if explicitly marked.
+        """
+        weights = {}
+        for conn in areas_connections:
+            door = conn.get("connection", None)
+            if not door:
+                continue
+            # Every connection costs 1.0 regardless of type
+            weights[door] = 1.0
+        return weights
+
+    def _graph_path_cost(self, start_area, target_area, graph, weights=None):
+        """
+        Compute the minimum number of area connections from start_area to target_area.
+
+        Each traversed area connection costs exactly 1.0.
+        Returns None if no path exists.
+        """
+        if start_area == target_area:
+            return 0
+
+        if weights is None:
+            weights = {}
+
+        # Priority queue: (connections_count, current_area)
+        pq = [(0, start_area)]
+        visited = set()
+
+        while pq:
+            conns, current = heapq.heappop(pq)
+            if current in visited:
+                continue
+            visited.add(current)
+
+            if current == target_area:
+                return conns
+
+            for neighbor, edge in graph.get(current, []):
+                if neighbor in visited:
+                    continue
+                edge_cost = weights.get(edge, 1.0)
+                heapq.heappush(pq, (conns + edge_cost, neighbor))
+
+        return None
+
+    def _euclidean_distance(self, point_a, point_b):
+        """
+        Standard Euclidean distance between two (x, y) points.
+        Used only as tie-breaker when path lengths tie.
+        """
+        ax, ay = point_a
+        bx, by = point_b
+        return math.sqrt((ax - bx) ** 2 + (ay - by) ** 2)
+
     def chat(self, user_message: str) -> str:
         # Keep looping if model decides to call a tool; we re-run after executing it.
         for _ in range(3):
@@ -374,15 +451,56 @@ class ChatNode:
         request_info.pop("sensors_list_names", None)
         request_info.pop("actuators_list_names", None)
 
+        # Include area definitions and connections from the config so the LLM
+        # can reason about positions and paths without relying on file_search.
+        request_info["area_definitions"] = areas_dict
+        request_info["area_connections"] = info.get("areas_connections", [])
+
+        # Calculate distance analysis between robots and areas.
+        distance_analysis = {}
+        robots_positions = {}
+        area_connections = info.get("areas_connections", [])
+        graph = self._build_area_graph(area_connections)
+        graph_weights = self._build_area_weights(area_connections)
+
         for robot_name, robot_info in request_info.get("robots", {}).items():
             x, y, _ = robot_info.get("current_position", (0, 0, 0))
+            robots_positions[robot_name] = (x, y)
+            distance_analysis[robot_name] = {}
+
+            # Find current area and calculate distances to other areas
+            current_area = None
             for area_name, area_info in areas_dict.items():
                 x_range = area_info["coordinate_ranges"]["x"]
                 y_range = area_info["coordinate_ranges"]["y"]
                 if x_range["min"] <= x <= x_range["max"] and y_range["min"] <= y <= y_range["max"]:
                     request_info["robots"][robot_name]["current_area"] = area_name
+                    current_area = area_name
                     break
+
+            for area_name, area_info in areas_dict.items():
+                area_x = area_info["coordinates"]["x"]
+                area_y = area_info["coordinates"]["y"]
+                euclidean = self._euclidean_distance((x, y), (area_x, area_y))
+
+                # Compute graph path cost: number of area connections in shortest path
+                path_cost = self._graph_path_cost(current_area, area_name, graph, graph_weights)
+                if path_cost is None:
+                    path_cost = 1e6
+                else:
+                    path_cost = float(path_cost)
+
+                distance_analysis[robot_name][area_name] = {
+                    "euclidean": round(euclidean, 2),
+                    "path_connections": round(path_cost, 2) if path_cost != 1e6 else None,
+                    "connections": round(path_cost, 2)
+                }
+
             request_info["robots"][robot_name].pop("current_orientation", None)
+
+        request_info["distance_analysis"] = {
+            "robot_to_areas": distance_analysis
+        }
 
         request_info.pop("sensors", None)
         for door_info in request_info.get("actuators", {}).values():

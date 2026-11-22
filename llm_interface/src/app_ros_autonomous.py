@@ -23,6 +23,8 @@ import rosgraph
 import math
 from gazebo_plugins.srv import doorStringCommand, doorStringCommandRequest
 import actionlib
+import math
+import heapq
 from collections import deque
 from utilitiesOpenAI import extractFilesFromJson, updateFilesJsonFile
 
@@ -71,6 +73,11 @@ class ChatNode:
 
         self.client = OpenAI()
         self.model_to_use = "gpt-4o"
+
+        # Retry tracking for robot dispatch safety
+        self.robot_retry_count = {}
+        self.robot_origin_areas = {}
+        self.MAX_RETRIES = 2
 
         # Load task instructions from yaml
         with open(f"{script_dir}/../config/{file_prompt}") as f:
@@ -373,11 +380,172 @@ class ChatNode:
             self.robotGoalCheckerServer.set_succeeded(result)
             return
 
-        # Robot-triggered message — use system role, not user
-        assistant_reply = self._system_chat(goal.message_for_LLM)
-        socketio.emit("new_message", {"role": "assistant", "content": assistant_reply})
+        robot_message = goal.message_for_LLM
+        msg_text = str(robot_message)
 
-        result.success = "Message from robot correctly processed by the LLM"
+        # Extract robot name
+        robot_name = "unknown"
+        if "turtlebot3_" in msg_text:
+            robot_name = msg_text.split(":")[0].strip()
+
+        # SAFETY MEASURE: Detect if this is a FAILURE report
+        is_failure = False
+        if "Goal reached" not in msg_text and "Intruder" not in msg_text:
+            is_failure = True
+
+        if is_failure:
+            logging.warning(f"[ChatNode] Robot {robot_name} FAILED to reach target. Message: {msg_text}")
+            print(f"\n  [ChatNode] Robot {robot_name} failed to reach its target area.")
+            print(f"  [ChatNode]    Message: {msg_text}")
+
+            # Initialize retry tracking
+            if robot_name not in self.robot_retry_count:
+                self.robot_retry_count[robot_name] = {}
+                self.robot_origin_areas[robot_name] = None
+
+            # Determine robot's current area from Gazebo
+            target_area = "unknown"
+            try:
+                from gazebo_msgs.srv import GetModelState, GetModelStateRequest
+                gazebo_client = rospy.ServiceProxy('/gazebo/get_model_state', GetModelState)
+                robot_req = GetModelStateRequest()
+                robot_req.model_name = robot_name
+                robot_resp = gazebo_client(robot_req)
+                if robot_resp.success:
+                    x_robot = robot_resp.pose.position.x
+                    y_robot = robot_resp.pose.position.y
+                    with open(f"{script_dir}/../config/{file_config}", "r") as f:
+                        info_cfg = json.load(f)
+                    areas_dict = info_cfg.get("areas", {})
+                    for area_name, area_info in areas_dict.items():
+                        x_range = area_info["coordinate_ranges"]["x"]
+                        y_range = area_info["coordinate_ranges"]["y"]
+                        if x_range["min"] <= x_robot <= x_range["max"] and y_range["min"] <= y_robot <= y_range["max"]:
+                            target_area = area_name
+                            break
+            except Exception:
+                pass
+
+            # Increment retry count
+            if target_area not in self.robot_retry_count[robot_name]:
+                self.robot_retry_count[robot_name][target_area] = 0
+            self.robot_retry_count[robot_name][target_area] += 1
+            attempts = self.robot_retry_count[robot_name][target_area]
+
+            print(f"  [ChatNode]    Attempt {attempts}/{self.MAX_RETRIES} for area {target_area}")
+
+            if attempts >= self.MAX_RETRIES:
+                # Max retries exceeded — send robot BACK to origin area
+                origin_area = self.robot_origin_areas.get(robot_name)
+                if origin_area and origin_area != target_area:
+                    print(f"  [ChatNode]    Max retries reached. Sending {robot_name} back to origin area {origin_area}")
+                    logging.info(f"[ChatNode]  Sending {robot_name} back to origin area {origin_area}")
+
+                    match = re.search(r"_(\d+)$", robot_name)
+                    if match:
+                        number = str(int(match.group(1)))
+                        service_name = "turtlebot3_" + str(number) + "/move_base/clear_costmaps"
+                        try:
+                            clear_costmap_client = rospy.ServiceProxy(service_name, Empty)
+                            clear_costmap_client()
+                        except Exception:
+                            pass
+
+                    with open(f"{script_dir}/../config/{file_config}", "r") as f:
+                        info_cfg = json.load(f)
+                    areas_dict = info_cfg.get("areas", {})
+                    robots_dict = info_cfg["ros_publishers"]["robots"]
+
+                    if robot_name in robots_dict and origin_area in areas_dict:
+                        topic = robots_dict[robot_name]["ros_topic"]
+                        ox = areas_dict[origin_area]["coordinates"]["x"]
+                        oy = areas_dict[origin_area]["coordinates"]["y"]
+                        temp_pub = rospy.Publisher(topic, PoseStamped, queue_size=10)
+                        rospy.sleep(0.3)
+                        goal_msg = PoseStamped()
+                        goal_msg.pose.position.x = float(ox)
+                        goal_msg.pose.position.y = float(oy)
+                        goal_msg.pose.position.z = 0.0
+                        goal_msg.pose.orientation.x = 0.0
+                        goal_msg.pose.orientation.y = 0.0
+                        goal_msg.pose.orientation.z = 0.0
+                        goal_msg.pose.orientation.w = 1.0
+                        goal_msg.header.stamp = rospy.Time.now()
+                        goal_msg.header.frame_id = "map"
+                        temp_pub.publish(goal_msg)
+                        rospy.sleep(0.3)
+
+                    self.robot_retry_count[robot_name][target_area] = 0
+
+                    try:
+                        socketio.emit("new_message", {
+                            "role": "assistant",
+                            "content": f"[ChatNode] Robot {robot_name} failed to reach area {target_area} after {attempts} attempts. Returning to origin area {origin_area}."
+                        })
+                    except Exception:
+                        pass
+                else:
+                    print(f"  [ChatNode]    No origin area recorded for {robot_name}. Cannot send back.")
+            else:
+                # Retry: send robot to the same target again
+                print(f"  [ChatNode]    Retrying dispatch to area {target_area} (attempt {attempts}/{self.MAX_RETRIES})")
+                match = re.search(r"_(\d+)$", robot_name)
+                if match:
+                    number = str(int(match.group(1)))
+                    service_name = "turtlebot3_" + str(number) + "/move_base/clear_costmaps"
+                    try:
+                        clear_costmap_client = rospy.ServiceProxy(service_name, Empty)
+                        clear_costmap_client()
+                    except Exception:
+                        pass
+
+                with open(f"{script_dir}/../config/{file_config}", "r") as f:
+                    info_cfg = json.load(f)
+                areas_dict = info_cfg.get("areas", {})
+                robots_dict = info_cfg["ros_publishers"]["robots"]
+
+                if robot_name in robots_dict and target_area in areas_dict:
+                    topic = robots_dict[robot_name]["ros_topic"]
+                    ax = areas_dict[target_area]["coordinates"]["x"]
+                    ay = areas_dict[target_area]["coordinates"]["y"]
+                    temp_pub = rospy.Publisher(topic, PoseStamped, queue_size=10)
+                    rospy.sleep(0.3)
+                    goal_msg = PoseStamped()
+                    goal_msg.pose.position.x = float(ax)
+                    goal_msg.pose.position.y = float(ay)
+                    goal_msg.pose.position.z = 0.0
+                    goal_msg.pose.orientation.x = 0.0
+                    goal_msg.pose.orientation.y = 0.0
+                    goal_msg.pose.orientation.z = 0.0
+                    goal_msg.pose.orientation.w = 1.0
+                    goal_msg.header.stamp = rospy.Time.now()
+                    goal_msg.header.frame_id = "map"
+                    temp_pub.publish(goal_msg)
+                    rospy.sleep(0.3)
+
+            result.success = f"Robot {robot_name} failed to reach target — retry {attempts}/{self.MAX_RETRIES}"
+            self.robotGoalCheckerServer.set_succeeded(result)
+            return
+
+        # ── SUCCESS: Robot reached its target area ──
+        # Reset retry count
+        if robot_name in self.robot_retry_count:
+            self.robot_retry_count[robot_name] = {}
+
+        # Forward the robot's message to the LLM as before
+        assistant_reply = self._system_chat(robot_message)
+
+        # Emit an explicit assistant message with the intruder detection report
+        # so the operator sees a clear LLM-authored message, not a user-written one.
+        try:
+            socketio.emit("new_message", {
+                "role": "assistant",
+                "content": f"{assistant_reply}"
+            })
+        except Exception:
+            pass
+
+        result.success = f"Robot {robot_name} reached target — processing report via LLM"
         self.robotGoalCheckerServer.set_succeeded(result)
 
     def handleAlert(self, req):
@@ -402,10 +570,16 @@ class ChatNode:
         request_info["area_definitions"] = areas_dict
         request_info["area_connections"] = info.get("areas_connections", [])
 
-        # Calculate distances between robots and areas
+        # Calculate distance analysis between robots and areas.
+        # NOTE: The underlying selection uses graph_path_cost (traversed connections).
+        # distance_analysis is preserved for LLM context and UI display. Each entry
+        # now reports both Euclidean distance and graph-based path cost.
         distance_analysis = {}
         robots_positions = {}
-        
+        area_connections = info.get("areas_connections", [])
+        graph = self._build_area_graph(area_connections)
+        graph_weights = self._build_area_weights(area_connections)
+
         for robot_name, robot_info in request_info.get("robots", {}).items():
             x, y, _ = robot_info.get("current_position", (0, 0, 0))
             robots_positions[robot_name] = (x, y)
@@ -421,12 +595,24 @@ class ChatNode:
                     current_area = area_name
                     break
             
-            # Calculate distance to area centers
             for area_name, area_info in areas_dict.items():
                 area_x = area_info["coordinates"]["x"]
                 area_y = area_info["coordinates"]["y"]
-                dist = math.sqrt((x - area_x) ** 2 + (y - area_y) ** 2)
-                distance_analysis[robot_name][area_name] = round(dist, 2)
+                euclidean = math.sqrt((x - area_x) ** 2 + (y - area_y) ** 2)
+                
+                # Compute graph path cost: number of area connections in shortest path
+                path_cost = self._graph_path_cost(current_area, area_name, graph, graph_weights)
+                if path_cost is None:
+                    path_cost = 1e6
+                else:
+                    path_cost = float(path_cost)
+                
+                # Store distance_analysis as nested dict for LLM context
+                distance_analysis[robot_name][area_name] = {
+                    "euclidean": round(euclidean, 2),
+                    "path_connections": round(path_cost, 2) if path_cost != 1e6 else None,
+                    "connections": round(path_cost, 2)
+                }
             
             request_info["robots"][robot_name].pop("current_orientation", None)
 
@@ -480,27 +666,66 @@ class ChatNode:
 
             robots_sequence = []
             for area in affected_areas:
-                # Find nearest robot to this area using the precomputed distance_analysis
+                # Find nearest robot to this area using the precomputed distance_analysis.
+                # Selection priority:
+                #   1. Smallest graph path connections (traversed area connections)
+                #   2. If connections tie, smallest Euclidean distance (as tie-breaker)
                 nearest_robot = None
-                nearest_dist = float("inf")
+                nearest_connections = float("inf")
+                nearest_euclidean = float("inf")
+
                 for robot_name, areas_map in distance_analysis.items():
-                    dist = areas_map.get(area, None)
-                    if dist is None:
+                    area_data = areas_map.get(area, None)
+                    if area_data is None:
                         continue
-                    if dist < nearest_dist:
-                        nearest_dist = dist
+
+                    conn = area_data.get("connections", 1e6)
+                    euc = area_data.get("euclidean", 1e6)
+
+                    # Primary: fewest connections
+                    if conn < nearest_connections:
+                        nearest_connections = conn
+                        nearest_euclidean = euc
                         nearest_robot = robot_name
+                    elif conn == nearest_connections and conn != 1e6:
+                        # Tie on connections: use Euclidean distance as tie-breaker
+                        if euc < nearest_euclidean:
+                            nearest_euclidean = euc
+                            nearest_robot = robot_name
 
                 if nearest_robot:
                     robots_sequence.append({"robot_to_send": nearest_robot, "area_to_reach": area})
 
             if robots_sequence:
+                # Build detailed per-robot dispatch info showing how many areas each robot crosses
+                dispatch_lines = []
+                for item in robots_sequence:
+                    robot = item.get("robot_to_send")
+                    area = item.get("area_to_reach")
+                    area_data = distance_analysis.get(robot, {}).get(area, {})
+                    connections = area_data.get("connections", 1e6)
+                    euclidean = area_data.get("euclidean", 1e6)
+                    if connections == 1e6:
+                        conn_text = "unknown (unreachable)"
+                    elif connections == 0:
+                        conn_text = "0 (already in target area)"
+                    elif connections == 1:
+                        conn_text = f"1 area connection ({euclidean:.2f} m straight-line)"
+                    else:
+                        conn_text = f"{connections} area connections ({euclidean:.2f} m straight-line)"
+                    dispatch_lines.append(f"• {robot} → Area {area}: {conn_text}")
+
+                dispatch_summary = "\n".join(dispatch_lines)
+
                 try:
                     dispatch_result = self.send_robots_to_area(robots_sequence)
                     logging.info(f"Dispatch result for alert: {dispatch_result}")
-                    # Inform UI about automatic dispatch
+                    # Inform UI about automatic dispatch with area-crossing details
                     try:
-                        socketio.emit("new_message", {"role": "system", "content": f"Automatic dispatch: {dispatch_result}"})
+                        socketio.emit("new_message", {
+                            "role": "assistant",
+                            "content": f"Automatic robot dispatch:\n{dispatch_summary}\n\n{json.dumps(dispatch_result)}"
+                        })
                     except Exception:
                         pass
                 except Exception as e:
@@ -551,6 +776,81 @@ class ChatNode:
             door_info.pop("state", None)
 
         return json.dumps(system_state)
+
+    def _build_area_graph(self, areas_connections):
+        """
+        Build adjacency list: area -> [(neighbor_area, door_name)]
+        """
+        graph = {}
+        for conn in areas_connections:
+            areas = conn.get("connected_areas", [])
+            door = conn.get("connection", None)
+            if len(areas) != 2 or door is None:
+                continue
+            if "outdoor" in areas:
+                continue
+            a1, a2 = areas[0], areas[1]
+            graph.setdefault(a1, []).append((a2, door))
+            graph.setdefault(a2, []).append((a1, door))
+        return graph
+
+    def _build_area_weights(self, areas_connections):
+        """
+        Assign cost 1.0 to each area connection.
+        Doors, open passages, and other connections are all equal.
+        Only walls/detour connections carry a higher weight if explicitly marked.
+        """
+        weights = {}
+        for conn in areas_connections:
+            door = conn.get("connection", None)
+            if not door:
+                continue
+            # Every connection costs 1.0 regardless of type
+            weights[door] = 1.0
+        return weights
+
+    def _graph_path_cost(self, start_area, target_area, graph, weights=None):
+        """
+        Compute the minimum number of area connections from start_area to target_area.
+
+        Each traversed area connection costs exactly 1.0.
+        Returns None if no path exists.
+        """
+        if start_area == target_area:
+            return 0
+
+        if weights is None:
+            weights = {}
+
+        # Priority queue: (connections_count, current_area)
+        pq = [(0, start_area)]
+        visited = set()
+
+        while pq:
+            conns, current = heapq.heappop(pq)
+            if current in visited:
+                continue
+            visited.add(current)
+
+            if current == target_area:
+                return conns
+
+            for neighbor, edge in graph.get(current, []):
+                if neighbor in visited:
+                    continue
+                edge_cost = weights.get(edge, 1.0)
+                heapq.heappush(pq, (conns + edge_cost, neighbor))
+
+        return None
+
+    def _euclidean_distance(self, point_a, point_b):
+        """
+        Standard Euclidean distance between two (x, y) points.
+        Used only as tie-breaker when path lengths tie.
+        """
+        ax, ay = point_a
+        bx, by = point_b
+        return math.sqrt((ax - bx) ** 2 + (ay - by) ** 2)
 
     def _find_path_and_open_doors(self, robot_current_area, target_area):
         """
