@@ -2,6 +2,7 @@
 import json
 import math
 import re
+import copy
 import warnings
 from pathlib import Path
 
@@ -182,11 +183,116 @@ MODEL_LABELS = {
 
 
 
+# ==================================================
+# PDF CONFIGURATION
+# ==================================================
 
+PDF_CONFIG = {
+
+    # ----------------------------------------------
+    # METRICS PLOT
+    # ----------------------------------------------
+
+    "metrics": {
+
+        "width": 1700,
+        "height": 800,
+        "scale": 2,
+
+        # Axis limits
+        "xaxis_min": None,
+        "xaxis_max": None,
+        "yaxis_min": -0.5,
+        "yaxis_max": 6,
+
+        # Borders
+        "figure_border": False,
+        "axis_border": True,
+
+        "border_color": "#000000",
+        "border_width": 0.7,
+
+        "marker_border_width": 1,
+
+        # Margins
+        "top_margin": 30,
+        "bottom_margin": 10,
+        "left_margin": 30,
+        "right_margin": 20,
+
+        # Font sizes
+        "tick_font_size": 14,
+        "axis_title_font_size": 18,
+        "title_font_size": 22,
+        "subplot_title_font_size": 16,
+        "legend_font_size": 14,
+    },
+
+
+    # ----------------------------------------------
+    # HEATMAP
+    # ----------------------------------------------
+
+    "heatmap": {
+
+        "width": 1600,
+        "height": 500,
+        "scale": 2,
+
+        "xaxis_min": None,
+        "xaxis_max": None,
+        "yaxis_min": None,
+        "yaxis_max": None,
+
+        "figure_border": False,
+        "subplot_border": False,
+        "axis_border": False,
+
+        "border_color": "#000000",
+        "border_width": 0.7,
+
+        "subplot_border_color": "#000000",
+        "subplot_border_width": 0.7,
+
+        "axis_border_color": "#000000",
+        "axis_border_width": 0.7,
+
+        "top_margin": 90,
+        "bottom_margin": 150,
+        "left_margin": 110,
+        "right_margin": 40,
+
+        "tick_font_size": 14,
+        "axis_title_font_size": 18,
+        "title_font_size": 22,
+        "subplot_title_font_size": 16,
+        "legend_font_size": 14,
+
+        "colorscale": "Blues",
+        "zmin": 0,
+        "zmax": 100,
+        "text_color": "black",
+        "text_size":16,
+        "colorbar": True,
+    },
+
+}
 
 
 
 # HELPER FUNCTIONS
+def export_plot_pdf(fig, plot_type):
+
+    config = PDF_CONFIG[plot_type]
+
+    return fig.to_image(
+        format="pdf",
+        width=config["width"],
+        height=config["height"],
+        scale=config["scale"],
+        engine="kaleido",
+    )
+
 
 def get_mode_label(mode):
     return MODE_LABELS.get(
@@ -1072,14 +1178,6 @@ def render_error_comparison_tables(
             hide_index=True,
         )
 
-        # CSV DOWNLOAD
-        st.download_button(
-            f"Download {model} error counts (CSV)",
-            data=table.to_csv(index=False).encode("utf-8"),
-            file_name=f"error_counts_{model}_{key_suffix}.csv",
-            mime="text/csv",
-            key=f"download_error_counts_{model}_{key_suffix}",
-        )
 
         # LATEX DOWNLOAD
         latex_code = error_subcategories_to_latex(
@@ -1103,7 +1201,8 @@ def render_error_comparison_tables(
 
 
 
-def create_figure(summary, selected_modes, selected_models):
+
+def create_figure(summary, selected_modes, selected_models, show_std=True):
 
     modes = [mode for mode in MODE_ORDER if mode in selected_modes]
     modes += [
@@ -1149,7 +1248,7 @@ def create_figure(summary, selected_modes, selected_models):
                 get_mode_label(mode) for mode in modes
             ],
             horizontal_spacing=0.045,
-            vertical_spacing=0.22,
+            vertical_spacing=0.15,
         )
 
         nrows = 2
@@ -1241,7 +1340,7 @@ def create_figure(summary, selected_modes, selected_models):
                     error_y=dict(
                         type="data",
                         array=yerr,
-                        visible=True,
+                        visible=show_std,
                         thickness=2,
                         width=6,
                     ),
@@ -1259,7 +1358,10 @@ def create_figure(summary, selected_modes, selected_models):
 
                     marker=dict(
                         size=10,
-                        line=dict(width=1, color="white"),
+                        line=dict(
+                            width=1,
+                            color="white",
+                        ),
                     ),
 
                     hovertemplate=(
@@ -1305,7 +1407,6 @@ def create_figure(summary, selected_modes, selected_models):
 
     fig.update_layout(
 
-        # Larger dimensions for the exported figure
         width=2400 if len(modes) == 5 else 1800,
         height=1500 if len(modes) == 5 else 650 * nrows,
 
@@ -1333,16 +1434,164 @@ def create_figure(summary, selected_modes, selected_models):
             y=-0.12,
             xanchor="center",
             x=0.5,
-            font=dict(size = 18),
+            font=dict(size=18),
             itemsizing="constant",
         ),
-
     )
 
-    # Larger subplot titles
     fig.update_annotations(
         font=dict(
             size=21,
+            family="Arial",
+        )
+    )
+
+    return fig
+
+
+# --------------------------------------------------
+# PDF CONFIGURATION
+# --------------------------------------------------
+
+def apply_pdf_config(fig, plot_type="metrics"):
+
+    config = PDF_CONFIG[plot_type]
+
+    # --------------------------------------------------
+    # GLOBAL DIMENSIONS
+    # --------------------------------------------------
+
+    fig.update_layout(
+        width=config["width"],
+        height=config["height"],
+
+        margin=dict(
+            t=config["top_margin"],
+            b=config["bottom_margin"],
+            l=config["left_margin"],
+            r=config["right_margin"],
+        ),
+
+        font=dict(
+            family="Arial",
+            size=config["tick_font_size"],
+        ),
+
+        legend=dict(
+            font=dict(
+                size=config["legend_font_size"]
+            )
+        ),
+    )
+
+    # --------------------------------------------------
+    # FIGURE BORDER
+    # --------------------------------------------------
+
+    if config["figure_border"]:
+
+        fig.update_layout(
+            paper_bgcolor="white",
+            plot_bgcolor="white",
+        )
+
+        fig.update_layout(
+            shapes=[
+                dict(
+                    type="rect",
+                    xref="paper",
+                    yref="paper",
+                    x0=0,
+                    y0=0,
+                    x1=1,
+                    y1=1,
+                    line=dict(
+                        color=config["border_color"],
+                        width=config["border_width"],
+                    ),
+                    fillcolor="rgba(0,0,0,0)",
+                    layer="above",
+                )
+            ]
+        )
+
+    # --------------------------------------------------
+    # AXIS CONFIGURATION
+    # --------------------------------------------------
+
+    for axis_name in fig.layout:
+
+        if not axis_name.startswith(("xaxis", "yaxis")):
+            continue
+
+        axis = getattr(fig.layout, axis_name)
+
+        if axis_name.startswith("xaxis"):
+
+            axis.update(
+                range=[
+                    config["xaxis_min"],
+                    config["xaxis_max"],
+                ] if (
+                    config["xaxis_min"] is not None
+                    or config["xaxis_max"] is not None
+                ) else None,
+            )
+
+        else:
+
+            axis.update(
+                range=[
+                    config["yaxis_min"],
+                    config["yaxis_max"],
+                ] if (
+                    config["yaxis_min"] is not None
+                    or config["yaxis_max"] is not None
+                ) else None,
+            )
+
+        axis.update(
+            tickfont=dict(
+                size=config["tick_font_size"]
+            ),
+
+            title_font=dict(
+                size=config["axis_title_font_size"]
+            ),
+        )
+
+        if config["axis_border"]:
+
+            axis.update(
+                showline=True,
+                mirror=True,
+                linecolor=config["border_color"],
+                linewidth=config["border_width"],
+            )
+
+    # --------------------------------------------------
+    # MARKER BORDER
+    # --------------------------------------------------
+
+    for trace in fig.data:
+
+        if trace.type == "scatter":
+
+            trace.update(
+                marker=dict(
+                    line=dict(
+                        width=config["marker_border_width"]
+                    )
+                )
+            )
+
+    # --------------------------------------------------
+    # SUBPLOT TITLES
+    # --------------------------------------------------
+
+    fig.update_annotations(
+        font=dict(
+            size=config["subplot_title_font_size"],
             family="Arial",
         )
     )
@@ -1378,6 +1627,8 @@ def create_heatmap(
     Returns:
         A Plotly Figure, or None if no modes, models, or data are available.
     """
+    config = PDF_CONFIG["heatmap"]
+
     categories = (
         selected_categories
         if selected_categories is not None
@@ -1448,9 +1699,14 @@ def create_heatmap(
                 z=z,
                 x=x_labels,
                 y=y_labels,
-                zmin=0,
-                zmax=100,
-                colorscale="Blues",
+                zmin=config["zmin"],
+                zmax=config["zmax"],
+                colorscale=config["colorscale"],
+
+                textfont=dict(
+                    color=config["text_color"],
+                    size=config["text_size"],
+                ),
                 colorbar=(
                     dict(title=colorbar_label)
                     if i == len(models)
@@ -1732,6 +1988,7 @@ def render_analysis(
         summary,
         selected_modes,
         selected_models,
+        show_std=False,
     )
 
     if fig is not None:
@@ -1749,40 +2006,23 @@ def render_analysis(
             },
             key=f"plot_{key_suffix}",
         )
-
-        st.download_button(
-            "Download plot (HTML)",
-            data=fig.to_html(include_plotlyjs=True),
-            file_name=f"spatial_reasoning_{key_suffix}.html",
-            mime="text/html",
-            key=f"download_plot_html_{key_suffix}",
-        )
-
-        st.download_button(
-            "Download plot (JPEG)",
-                data=fig.to_image(
-                format="jpeg",
-                width=1800,
-                height=900,
-                scale=2,
-            ),
-            file_name=f"spatial_reasoning_{key_suffix}.jpg",
-            mime="image/jpeg",
-            key=f"download_plot_jpeg_{key_suffix}",
-        )
         
+        # Create an independent copy for PDF export.
+        pdf_fig = apply_pdf_config(
+            copy.deepcopy(fig),
+            plot_type="metrics",
+        )
+
         st.download_button(
             "Download plot (PDF)",
-            data=fig.to_image(
+            data=pdf_fig.to_image(
                 format="pdf",
-                width=1800,
-                height=900,
+                scale=PDF_CONFIG["metrics"]["scale"],
             ),
             file_name=f"spatial_reasoning_{key_suffix}.pdf",
             mime="application/pdf",
             key=f"download_plot_pdf_{key_suffix}",
         )
-
 
     
     # Table stats
@@ -1800,14 +2040,6 @@ def render_analysis(
 
     st.dataframe(display_summary, use_container_width=True)
 
-    st.download_button(
-        "Download statistics (CSV)",
-        data=summary.to_csv(index=False).encode("utf-8"),
-        file_name=f"error_rate_statistics_{key_suffix}.csv",
-        mime="text/csv",
-        key=f"download_stats_{key_suffix}",
-    )
-    
 
     # Table pivot
 
@@ -1834,13 +2066,6 @@ def render_analysis(
 
         st.dataframe(pivot, use_container_width=True)
 
-        st.download_button(
-            "Download comparison table (CSV)",
-            data=pivot.to_csv().encode("utf-8"),
-            file_name=f"error_rate_summary_table_{key_suffix}.csv",
-            mime="text/csv",
-            key=f"download_pivot_{key_suffix}",
-        )
 
         # Generate Overleaf LaTeX code
         latex_code = comparison_table_to_latex(
@@ -1878,14 +2103,6 @@ def render_analysis(
                 ),
             ),
             use_container_width=True,
-        )
-
-        st.download_button(
-            "Download individual runs (CSV)",
-            data=valid[columns].to_csv(index=False).encode("utf-8"),
-            file_name=f"individual_run_error_rates_{key_suffix}.csv",
-            mime="text/csv",
-            key=f"download_runs_{key_suffix}",
         )
 
 
@@ -1963,52 +2180,24 @@ def render_analysis(
                     key=f"heatmap_prevalence_{key_suffix}",
                 )
 
-                st.download_button(
-                    "Download prevalence heatmap (HTML)",
-                    data=fig_prevalence.to_html(
-                        include_plotlyjs=True
-                    ),
-                    file_name=(
-                        f"heatmap_prevalence_{key_suffix}.html"
-                    ),
-                    mime="text/html",
-                    key=f"download_prevalence_{key_suffix}",
+                # Apply PDF configuration
+                pdf_fig = apply_pdf_config(
+                    copy.deepcopy(fig_prevalence),
+                    plot_type="heatmap",
                 )
 
-                st.download_button(
-                    "Download prevalence heatmap (JPEG)",
-                    data=fig_prevalence.to_image(
-                        format="jpeg",
-                        width=1600,
-                        height=500,
-                        scale=2,
-                    ),
-                    file_name=f"heatmap_prevalence_{key_suffix}.jpg",
-                    mime="image/jpeg",
-                    key=f"download_prevalence_jpeg_{key_suffix}",
+                # Export PDF
+                pdf_data = export_plot_pdf(
+                    pdf_fig,
+                    plot_type="heatmap",
                 )
 
                 st.download_button(
                     "Download prevalence heatmap (PDF)",
-                    data=fig_prevalence.to_image(
-                        format="pdf",
-                        width=1600,
-                        height=500,
-                    ),
+                    data=pdf_data,
                     file_name=f"heatmap_prevalence_{key_suffix}.pdf",
                     mime="application/pdf",
                     key=f"download_prevalence_pdf_{key_suffix}",
-                )
-
-
-                st.download_button(
-                    "Download prevalence data (CSV)",
-                    data=prevalence.to_csv().encode("utf-8"),
-                    file_name=(
-                        f"heatmap_prevalence_data_{key_suffix}.csv"
-                    ),
-                    mime="text/csv",
-                    key=f"download_prevalence_csv_{key_suffix}",
                 )
 
 
@@ -2031,8 +2220,8 @@ def render_analysis(
                 metric_df=distribution,
                 selected_modes=selected_modes,
                 selected_models=selected_models,
-                title="Error distribution",
-                colorbar_label="Error occurrences (%)",
+                title="",
+                colorbar_label="Occurrances (%)",
                 selected_categories=selected_heatmap_categories,
             )
 
@@ -2044,53 +2233,26 @@ def render_analysis(
                     key=f"heatmap_distribution_{key_suffix}",
                 )
 
-                st.download_button(
-                    "Download distribution heatmap (HTML)",
-                    data=fig_distribution.to_html(
-                        include_plotlyjs=True
-                    ),
-                    file_name=(
-                        f"heatmap_distribution_{key_suffix}.html"
-                    ),
-                    mime="text/html",
-                    key=f"download_distribution_html_{key_suffix}",
+                # Apply PDF configuration
+                pdf_fig = apply_pdf_config(
+                    copy.deepcopy(fig_distribution),
+                    plot_type="heatmap",
                 )
 
-                st.download_button(
-                    "Download distribution heatmap (JPEG)",
-                        data=fig_distribution.to_image(
-                        format="jpeg",
-                        width=1600,
-                        height=500,
-                        scale=2,
-                    ),
-                    file_name=f"heatmap_distribution_{key_suffix}.jpg",
-                    mime="image/jpeg",
-                    key=f"download_distribution_jpeg_{key_suffix}",
+                # Export PDF
+                pdf_data = export_plot_pdf(
+                    pdf_fig,
+                    plot_type="heatmap",
                 )
-
 
                 st.download_button(
                     "Download distribution heatmap (PDF)",
-                    data=fig_distribution.to_image(
-                        format="pdf",
-                        width=1600,
-                        height=500,
-                    ),
+                    data=pdf_data,
                     file_name=f"heatmap_distribution_{key_suffix}.pdf",
                     mime="application/pdf",
                     key=f"download_distribution_pdf_{key_suffix}",
                 )
 
-                st.download_button(
-                    "Download distribution data (CSV)",
-                    data=distribution.to_csv().encode("utf-8"),
-                    file_name=(
-                        f"heatmap_distribution_data_{key_suffix}.csv"
-                    ),
-                    mime="text/csv",
-                    key=f"download_distribution_csv_{key_suffix}",
-                )
                 
             render_error_comparison_tables(
                 data=filtered,
