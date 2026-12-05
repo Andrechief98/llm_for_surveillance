@@ -10,25 +10,31 @@ end
 
 
 %% DATA SETUP
-Scenario = 2; % Choose scenario 1 or 2 
+Scenario = 1; % Choose scenario 1 or 2 
 Modality = 0; %Choose 0 for unlimited iterations, 1 for limit depending on the number of active sensor
-C = 120;
+B = 120;
 n_trials = 2;
 timestampText = char(datetime('now', 'Format', 'yyyy-MM-dd_HH-mm'));
+save_results = 0; % Change to 1 (or othe numbers) to save logs
+
 
 if Scenario == 1
     [areaCoordinates, sensorToAreas, robotInitialPositions] = environment1();
     testFcn = @testEnvironment1;
-    logFileName   = ['matlab_log_env1_' timestampText '.txt'];
-    diary(logFileName)
+    if save_results ~= 0
+        logFileName   = ['matlab_log_env1_' timestampText '.txt'];
+        diary(logFileName)
+    end    
 else
     [areaCoordinates, sensorToAreas, robotInitialPositions] = environment2();
     testFcn = @testEnvironment2;
-    logFileName   = ['matlab_log_env2_' timestampText '.txt'];
-    diary(logFileName)
+    if save_results ~= 0
+        logFileName   = ['matlab_log_env2_' timestampText '.txt'];
+        diary(logFileName)
+    end
 end
 
-fprintf('\n========== Simulation in environment %d, mode %d, B = %d ==========\n', Scenario, Modality, C);
+fprintf('\n========== Simulation in environment %d, mode %d, B = %d ==========\n', Scenario, Modality, B);
 areaNames = fieldnames(areaCoordinates);
 sensorNames = fieldnames(sensorToAreas);
 n_test = size(testFcn(1), 1); %discarded, it is just to count the amount of sequences present
@@ -208,7 +214,7 @@ for trial=1:n_trials
             end
             
             %% Optimization problem       
-            %C = 40;
+            %B = 40;
             nx = numRobots * numAreas;
 
             % Setup variabili e obiettivo
@@ -221,7 +227,7 @@ for trial=1:n_trials
             for r = 1:numRobots
                 for a = 1:numAreas
                     if (cost(r,a) == 0)
-                        cost(r,a) = 1e2;                                    % Huge cost for already monitored area
+                        cost(r,a) = 1e2;                                    % Huge cost for already monitored area and not verified by sensors
                     end
                 end
             end
@@ -236,7 +242,7 @@ for trial=1:n_trials
             format short                                                    % To come back to 4 decimal values
             
             
-            f = [cost(1,:)'; cost(2,:)'; -C];
+            f = [cost(1,:)'; cost(2,:)'; -B];
             
             % Bounds to ban deployment in non-active areas
             lb = zeros(nvars,1);
@@ -436,7 +442,9 @@ group_results = table(sequence_type, n_active_sensors, success_rate_per_group', 
     'VariableNames', {'SequenceType', 'ActiveSensors', 'SuccessRate'});
 disp(group_results)
 
-diary off
+if save_results ~= 0
+    diary off
+end
 
 %%
 %%%%%%%%%%
